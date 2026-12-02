@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#15191b" />
+    <meta name="description" content="SCHUSS: Cortina, a fan-made browser ski game on the Olimpia delle Tofane." />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <title>SCHUSS: Cortina</title>
+    <script type="module" crossorigin src="./assets/index-xodFhfOw.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-DN6XvwWZ.css">
+  </head>
+  <body>
+    <canvas id="game" tabindex="0"></canvas>
+    <div id="ui"></div>
+    <div id="loading">
+      <svg class="peaks" viewBox="0 0 520 120" aria-hidden="true">
+        <defs>
+          <linearGradient id="lg" x1="0" x2="0" y1="0" y2="1">
+            <stop offset="0" stop-color="#ffb6a0" />
+            <stop offset="1" stop-color="#6a4a52" />
+          </linearGradient>
+        </defs>
+        <path d="M0 120 L40 88 L70 96 L120 40 L150 58 L178 22 L205 46 L240 30 L270 64 L300 50 L340 84 L372 60 L410 92 L450 70 L520 104 L520 120 Z" fill="url(#lg)" opacity="0.85" />
+        <path d="M0 120 L60 104 L110 92 L160 100 L230 84 L300 98 L380 88 L450 102 L520 96 L520 120 Z" fill="#15191b" />
+      </svg>
+      <div class="logo" style="text-align: center">
+        <span class="big">SCH<span>U</span>SS</span>
+        <span class="small">Cortina</span>
+      </div>
+      <div class="bar"><i id="loadBar"></i></div>
+      <div class="label" id="loadLabel">Grooming the Olimpia…</div>
+      <div class="fact"><b id="factHead">Did you know?</b><p id="factText"></p></div>
+    </div>
+  </body>
+</html>

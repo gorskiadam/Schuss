@@ -1,0 +1,161 @@
+import { describe, it, expect } from 'vitest';
+import {
+  gravityAlongSlope, dragDecel, terminalSpeed, applyGrip, SkierBody, G, CDA_STAND, CDA_TUCK,
+  type PhysicsEnv, type V3,
+} from '../src/skier/physics';
+import { SURF_GROOMED } from '../src/world/heightfield';
+
+const deg = (d: number) => (d * Math.PI) / 180;
+
+function plane(angleDeg: number): PhysicsEnv {
+  const t = Math.tan(deg(angleDeg));
+  return {
+    height: (_x, z) => -z * t,
+    normal: (_x, _z, out: V3) => {
+      const l = Math.sqrt(1 + t * t);
+      out.x = 0; out.y = 1 / l; out.z = t / l;
+      return out;
+    },
+    surface: () => SURF_GROOMED,
+  };
+}
+
+describe('slope force', () => {
+  it('gravity along the slope has magnitude g*sin(theta)', () => {
+    for (const a of [5, 17, 33]) {
+      const n = { x: 0, y: Math.cos(deg(a)), z: Math.sin(deg(a)) };
+      const g = gravityAlongSlope(n);
+      expect(Math.hypot(g.x, g.y, g.z)).toBeCloseTo(G * Math.sin(deg(a)), 5);
+      // and lies in the plane
+      expect(g.x * n.x + g.y * n.y + g.z * n.z).toBeCloseTo(0, 6);
+    }
+  });
+  it('flat ground gives no in-plane gravity', () => {
+    const g = gravityAlongSlope({ x: 0, y: 1, z: 0 });
+    expect(Math.hypot(g.x, g.y, g.z)).toBeCloseTo(0, 6);
+  });
+});
+
+describe('drag', () => {
+  it('scales with v^2 and drag area', () => {
+    expect(dragDecel(20, 0.5)).toBeCloseTo(4 * dragDecel(10, 0.5), 6);
+    expect(dragDecel(20, CDA_TUCK)).toBeLessThan(dragDecel(20, CDA_STAND));
+  });
+  it('a tuck has a much higher terminal speed', () => {
+    const stand = terminalSpeed(deg(25), 0.05, CDA_STAND);
+    const tuck = terminalSpeed(deg(25), 0.05, CDA_TUCK);
+    expect(tuck / stand).toBeGreaterThan(1.4);
+    expect(terminalSpeed(deg(1), 0.05, CDA_TUCK)).toBe(0);
+  });
+});
+
+describe('carve vs skid', () => {
+  it('a carve (small angle) keeps nearly all speed, a skid scrubs it', () => {
+    const v = 20;
+    const carveAng = deg(2);
+    const skidAng = deg(40);
+    const c = applyGrip(v * Math.cos(carveAng), v * Math.sin(carveAng), G, 1 / 120);
+    const s = applyGrip(v * Math.cos(skidAng), v * Math.sin(skidAng), G, 1 / 120);
+    // simulate removing all lateral velocity over several steps
+    let cl = c.vLat, sl = s.vLat;
+    for (let i = 0; i < 400; i++) {
+      cl = applyGrip(0, cl, G, 1 / 120).vLat;
+      sl = applyGrip(0, sl, G, 1 / 120).vLat;
+    }
+    const carveSpeed = Math.hypot(c.vAlong, cl);
+    const skidSpeed = Math.hypot(s.vAlong, sl);
+    expect(carveSpeed / v).toBeGreaterThan(0.99);
+    expect(skidSpeed / v).toBeLessThan(0.8);
+  });
+  it('grip removal is limited by available grip', () => {
+    const r = applyGrip(10, 5, 2, 0.1);
+    expect(r.vLat).toBeCloseTo(4.8, 6);
+    expect(r.latAccel).toBeCloseTo(2, 6);
+  });
+});
+
+describe('skier body', () => {
+  it('accelerates down a slope and a tuck is faster than standing', () => {
+    const run = (tuck: boolean) => {
+      const env = plane(20);
+      const b = new SkierBody();
+      b.place(0, 0, 0, env, 5);
+      for (let i = 0; i < 120 * 30; i++) b.step(1 / 120, { steer: 0, push: false, brake: false, tuck, jumpHeld: false }, env);
+      return b.speed;
+    };
+    const stand = run(false);
+    const tuck = run(true);
+    expect(stand).toBeGreaterThan(15);
+    expect(tuck).toBeGreaterThan(stand * 1.25);
+    expect(tuck * 3.6).toBeLessThan(170);
+  });
+  it('braking stops the skier on a gentle slope', () => {
+    const env = plane(8);
+    const b = new SkierBody();
+    b.place(0, 0, 0, env, 15);
+    for (let i = 0; i < 120 * 8; i++) b.step(1 / 120, { steer: 0, push: false, brake: true, tuck: false, jumpHeld: false }, env);
+    expect(b.speed).toBeLessThan(0.5);
+  });
+  it('a held hard turn skids and loses more speed than a gentle carve', () => {
+    const go = (steer: number) => {
+      const env = plane(15);
+      const b = new SkierBody();
+      b.place(0, 0, 0, env, 22);
+      for (let i = 0; i < 120 * 1.2; i++) b.step(1 / 120, { steer, push: false, brake: false, tuck: false, jumpHeld: false }, env);
+      return b.speed;
+    };
+    expect(go(1)).toBeLessThan(go(0.15));
+  });
+  it('pops a jump on space release', () => {
+    const env = plane(10);
+    const b = new SkierBody();
+    b.place(0, 0, 0, env, 10);
+    for (let i = 0; i < 40; i++) b.step(1 / 120, { steer: 0, push: false, brake: false, tuck: false, jumpHeld: true }, env);
+    b.step(1 / 120, { steer: 0, push: false, brake: false, tuck: false, jumpHeld: false }, env);
+    expect(b.grounded).toBe(false);
+  });
+});
+
+describe('speed burst', () => {
+  const ride = (taps: number[], sec: number, start = 5) => {
+    const env = plane(6);
+    const b = new SkierBody();
+    b.place(0, 0, 0, env, start);
+    const steps = Math.round(120 * sec);
+    for (let i = 0; i < steps; i++) {
+      if (taps.includes(i)) b.burst();
+      b.step(1 / 120, { steer: 0, push: false, brake: false, tuck: false, jumpHeld: false }, env);
+    }
+    return b;
+  };
+  it('each tap adds a burst of speed, and taps can be repeated without limit', () => {
+    const none = ride([], 2).speed;
+    const one = ride([0], 2).speed;
+    const many = ride([0, 60, 120, 180], 2).speed;
+    expect(one - none).toBeGreaterThan(4);
+    expect(many - one).toBeGreaterThan(10);
+  });
+  it('a burst fades out after a moment and stops pushing at the cap', () => {
+    const b = ride([0], 1);
+    expect(b.boostTime).toBe(0);
+    expect(b.boosting).toBe(false);
+    const fast = ride([0], 0.05, 52);
+    expect(fast.boosting).toBe(false);
+  });
+});
+
+describe('speed burst from a standstill', () => {
+  it('gets the skier moving out of a flat start gate', () => {
+    const t = Math.tan((2 * Math.PI) / 180);
+    const env: PhysicsEnv = {
+      height: (_x, z) => -z * t,
+      normal: (_x, _z, out: V3) => { const l = Math.sqrt(1 + t * t); out.x = 0; out.y = 1 / l; out.z = t / l; return out; },
+      surface: () => SURF_GROOMED,
+    };
+    const b = new SkierBody();
+    b.place(0, 0, 0, env, 0);
+    b.burst();
+    for (let i = 0; i < 60; i++) b.step(1 / 120, { steer: 0, push: false, brake: false, tuck: false, jumpHeld: false }, env);
+    expect(b.speed).toBeGreaterThan(4);
+  });
+});

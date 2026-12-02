@@ -1,0 +1,1960 @@
+// Game orchestrator: state machine (Title -> Skiing <-> Boarding / Lift -> Summary / Results), modes, overlays.
+import * as THREE from 'three';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { BokehPass } from 'three/examples/jsm/postprocessing/BokehPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+
+import type { WorldData } from '../world/terrainGen';
+import type { Route, Projection } from '../world/routes';
+import { TerrainRenderer, createTerrainMaterial, buildFarTerrain, terrainUniforms } from '../world/terrainMesh';
+import { DayLight } from '../world/sky';
+import { Forest, type Obstacle } from '../world/trees';
+import { Props, netOffset } from '../world/props';
+import { SkiTracks, Particles, Snowfall, Streaks, FogBank } from '../world/fx';
+import { SURF_POWDER, SURF_ROCK, SURFACE_NAMES } from '../world/heightfield';
+import { SkierBody, SURFACE_PROPS, type PhysicsEnv, type CollisionResult, type SkierInput } from '../skier/physics';
+import { SkierModel, DEFAULT_POSE, PLAYER_COLORS, type Pose } from '../skier/model';
+import { GhostRecorder, ghostAt } from '../skier/ghost';
+import { AISkiers } from '../skier/ai';
+import { Lift } from '../lifts/lift';
+import { nextLiftSpeed, clockMinutesFor } from '../lifts/liftMath';
+import { CameraRig, SKI_CAMS, LIFT_CAMS } from '../camera/rig';
+import { RunTimer, formatTime, splitDelta, medalFor, type CourseTiming, type TimingEvent } from '../modes/timing';
+import { dailySpec, todayKey, type DailySpec } from '../modes/daily';
+import { Input, keyLabel, type Action } from './input';
+import { AudioEngine } from '../audio/audio';
+import { QUALITY, detectQuality, saveSettings, type Settings, type Quality } from './settings';
+import { store, type LifetimeStats, type GhostFrame, type ProfileSample, type BestRecord } from './save';
+import { Hud, LiftHud } from '../ui/hud';
+import { ShortcutBoard, type BoardCtx } from '../ui/board';
+import { Menus, type DayStats, type ResultData } from '../ui/menus';
+import { t, setLang } from '../ui/i18n';
+import { h } from '../ui/dom';
+import { DAY, LIFTS, LANDMARKS, ROUTES, type WeatherId } from '../data/course';
+
+type State = 'title' | 'skiing' | 'boarding' | 'lift' | 'summary' | 'results';
+type Mode = 'none' | 'free' | 'tt' | 'daily' | 'school';
+
+const STEP = 1 / 120;
+const QUALITY_ORDER: Quality[] = ['low', 'medium', 'high', 'ultra'];
+
+interface Boarding {
+  lift: Lift;
+  phase: 'glide' | 'wait';
+  t: number;
+  from: THREE.Vector3;
+  to: THREE.Vector3;
+  yaw: number;
+  chair: number;
+  seat: number;
+}
+
+interface Ride {
+  lift: Lift;
+  chair: number;
+  seat: number;
+  lastS: number;
+  lastClunk: number;
+}
+
+interface SchoolState {
+  step: number;
+  done: boolean[];
+  left: number;
+  right: number;
+  tuck: number;
+  wasFast: boolean;
+  pushes: number;
+  good: number;
+}
+
+const SCHOOL_STEPS = ['carve', 'tuck', 'jump', 'brake', 'skate', 'lift'] as const;
+
+function emptyDay(): DayStats {
+  return { runs: 0, vertical: 0, distance: 0, topSpeed: 0, skiTime: 0, liftTime: 0, crashes: 0, airTime: 0, bestOlimpia: Infinity };
+}
+
+export class Game {
+  readonly renderer: THREE.WebGLRenderer;
+  readonly scene = new THREE.Scene();
+  readonly world: WorldData;
+  readonly rig: CameraRig;
+  readonly day: DayLight;
+  terrain!: TerrainRenderer;
+  forest!: Forest;
+  props!: Props;
+  lifts: Lift[] = [];
+  tracks!: SkiTracks;
+  particles!: Particles;
+  snow!: Snowfall;
+  streaks!: Streaks;
+  fogBank!: FogBank;
+  ai!: AISkiers;
+  readonly input: Input;
+  readonly audio = new AudioEngine();
+  settings: Settings;
+  hud!: Hud;
+  liftHud!: LiftHud;
+  board!: ShortcutBoard;
+  menus!: Menus;
+  private uiRoot: HTMLElement;
+  private debugEl!: HTMLElement;
+  private veil!: HTMLElement;
+  private veilText!: HTMLElement;
+
+  readonly body = new SkierBody();
+  readonly model = new SkierModel(PLAYER_COLORS);
+  ghostModel!: SkierModel;
+  private pose: Pose = { ...DEFAULT_POSE };
+  private prevPos = new THREE.Vector3();
+  private curPos = new THREE.Vector3();
+  private renderPos = new THREE.Vector3();
+
+  state: State = 'title';
+  mode: Mode = 'none';
+  paused = false;
+  mapOpen = false;
+  photo = false;
+  debug = false;
+  private menuScreen: 'none' | 'title' | 'sub' = 'none';
+
+  clock = 12 * 60;
+  weather: WeatherId = 'bluebird';
+  simTime = 0;
+  private acc = 0;
+  private last = performance.now();
+  private fps = 60;
+  private fpsAcc = 0;
+  private fpsFrames = 0;
+  private perfWatch = 0;
+  private perfSamples: number[] = [];
+
+  // route tracking
+  private hints: number[];
+  private proj: Projection[];
+  private prevProj: Projection[];
+  curRoute = -1;
+  private checkpoint = { x: 0, z: 0, yaw: 0, s: 0, route: 0 };
+  private lastCheckpointS: number[];
+
+  // timing
+  private timer: RunTimer | null = null;
+  private timedRoute: Route | null = null;
+  private runClock = 0;
+  private bestRecord: BestRecord | null = null;
+  private ghostRec = new GhostRecorder();
+  private ghostFrames: GhostFrame[] | null = null;
+  private countdown = 0;
+  private finishedAt = -1;
+  private ttRouteId = 'olimpia';
+  private daily: DailySpec | null = null;
+  private medals = { bronze: 150, silver: 132, gold: 118, record: 108 };
+  private freeTimerValid = false;
+
+  // lifts
+  private boarding: Boarding | null = null;
+  private ride: Ride | null = null;
+  liftMult = 1;
+  private continueUp = true;
+  private skipping = false;
+
+  // free ride / stats
+  dayStats: DayStats = emptyDay();
+  private lifetime: LifetimeStats;
+  private vertSinceLift = 0;
+  private lastRunAnnounced = false;
+  private closedToastShown = false;
+  private profile: ProfileSample[] = [];
+  private profileDist = 0;
+  private lastProfilePos = new THREE.Vector3();
+  private dayEnding = false;
+  private school: SchoolState | null = null;
+  private schoolCard: HTMLElement | null = null;
+  private pushPhase = 0;
+  private airSmooth = 0;
+  private crashHandled = false;
+  private lastSurfaceSpray = 0;
+  // speed burst (tap E, unlimited, every mode)
+  private boostSmooth = 0;
+
+  // photo mode
+  private photoCam = { pos: new THREE.Vector3(), yaw: 0, pitch: 0 };
+  private photoState = { minutes: 12 * 60, focus: 20, aperture: 0, weather: 'bluebird' as string };
+
+  // post
+  private composer: EffectComposer | null = null;
+  private bloom: UnrealBloomPass | null = null;
+  private bokeh: BokehPass | null = null;
+  private useBloom = false;
+
+  private flyCurve: THREE.CatmullRomCurve3;
+  private flyLook: THREE.CatmullRomCurve3;
+  private env: PhysicsEnv;
+  private obstacleBuf: Obstacle[] = [];
+
+  constructor(canvas: HTMLCanvasElement, uiRoot: HTMLElement, world: WorldData, settings: Settings) {
+    this.world = world;
+    this.settings = settings;
+    this.uiRoot = uiRoot;
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+    this.renderer.setSize(window.innerWidth, window.innerHeight);
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    this.rig = new CameraRig(world.hf, window.innerWidth / window.innerHeight);
+    this.scene.add(this.rig.camera);
+    this.day = new DayLight(this.renderer, this.scene);
+    this.input = new Input(canvas, settings.bindings);
+    this.lifetime = store.stats();
+    this.hints = world.routes.map(() => -1);
+    this.proj = world.routes.map(() => ({ idx: 0, s: 0, d: 1e9, dist: 1e9 }));
+    this.prevProj = this.proj.map((p) => ({ ...p }));
+    this.lastCheckpointS = world.routes.map(() => -1);
+
+    const hf = world.hf;
+    const nTmp = { x: 0, y: 1, z: 0 };
+    void nTmp;
+    this.env = {
+      height: (x, z) => hf.height(x, z),
+      normal: (x, z, out) => hf.normal(x, z, out),
+      surface: (x, z) => hf.surfaceAt(x, z),
+      collide: (x, z) => this.collide(x, z),
+    };
+
+    // title flyover path (golden hour)
+    const P = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z);
+    this.flyCurve = new THREE.CatmullRomCurve3(
+      [P(900, 2420, 300), P(520, 2380, -380), P(150, 2400, -860), P(-260, 2430, -980), P(-330, 2480, -560), P(-120, 2240, -60), P(420, 2050, 420), P(1000, 2150, 600)],
+      true, 'centripetal',
+    );
+    this.flyLook = new THREE.CatmullRomCurve3(
+      [P(-200, 2500, -1700), P(-400, 2600, -2100), P(-80, 2200, -760), P(-60, 2140, -700), P(400, 1900, 400), P(800, 2200, 3500), P(3000, 2600, 5500), P(-800, 2700, -2200)],
+      true, 'centripetal',
+    );
+  }
+
+  /** build heavy world pieces with progress callbacks */
+  async build(progress: (f: number, label: string) => void) {
+    const y = () => new Promise<void>((r) => setTimeout(r, 0));
+    const world = this.world;
+    const mat = createTerrainMaterial();
+    this.terrain = new TerrainRenderer(world.hf, mat);
+    this.terrain.prebuild();
+    this.scene.add(this.terrain.group);
+    const far = buildFarTerrain(mat);
+    this.scene.add(far);
+    progress(0.88, 'loading.forest');
+    await y();
+    this.forest = new Forest(world);
+    this.scene.add(this.forest.group);
+    this.props = new Props(world);
+    this.scene.add(this.props.group);
+    progress(0.93, 'loading.lifts');
+    await y();
+    this.lifts = LIFTS.map((d) => new Lift(d, world.hf));
+    for (const l of this.lifts) this.scene.add(l.group);
+    this.tracks = new SkiTracks(world.hf);
+    this.scene.add(this.tracks.mesh);
+    this.particles = new Particles();
+    this.particles.setViewport(window.innerHeight);
+    this.scene.add(this.particles.points);
+    this.snow = new Snowfall();
+    this.scene.add(this.snow.points);
+    this.streaks = new Streaks();
+    this.rig.camera.add(this.streaks.lines);
+    this.fogBank = new FogBank();
+    this.scene.add(this.fogBank.group);
+    this.ai = new AISkiers(world.hf, world.routes, 9);
+    this.scene.add(this.ai.group);
+    this.scene.add(this.model.root);
+    this.ghostModel = new SkierModel(PLAYER_COLORS, { ghost: true });
+    this.ghostModel.root.visible = false;
+    this.scene.add(this.ghostModel.root);
+    progress(0.97, 'loading.sky');
+    await y();
+    this.buildUi();
+    this.applySettings(true);
+    this.day.setWeather('bluebird');
+    this.day.setTime(16 * 60 + 52);
+    this.terrain.warm(this.flyCurve.getPoint(0));
+    window.addEventListener('resize', () => this.onResize());
+    const startAudio = () => {
+      this.audio.start();
+      this.applyAudio();
+    };
+    window.addEventListener('pointerdown', startAudio);
+    window.addEventListener('keydown', startAudio);
+    window.addEventListener('gamepadconnected', () => this.hud.toast(t('toast.gamepad')));
+    this.renderer.domElement.addEventListener('click', () => {
+      if (this.photo && !this.input.pointerLocked) this.input.requestPointerLock();
+    });
+    progress(1, 'loading.done');
+  }
+
+  private buildUi() {
+    this.hud = new Hud();
+    this.liftHud = new LiftHud({
+      skip: () => this.skipLift(),
+      speed: () => this.cycleLiftSpeed(),
+      getOff: () => this.toggleGetOff(),
+    });
+    this.board = new ShortcutBoard(this.input);
+    this.board.canGetOff = () => this.canGetOff();
+    this.board.canBoost = () => this.canBoost();
+    this.board.onToggle = (c) => {
+      this.settings.boardCollapsed = c;
+      saveSettings(this.settings);
+    };
+    this.menus = new Menus({
+      input: this.input,
+      settings: this.settings,
+      world: this.world,
+      lifts: this.lifts,
+      applySettings: () => this.applySettings(),
+      startFreeRide: () => this.startFreeRide(),
+      startSchool: () => this.startSchool(),
+      startTimeTrial: (r) => this.startTimeTrial(r),
+      startDaily: () => this.startDaily(),
+      dailySpec: () => dailySpec(todayKey()),
+      click: () => this.audio.click(),
+    });
+    this.debugEl = h('div', { id: 'debug', class: 'glass hidden' });
+    this.veilText = h('div', { class: 'whoosh' });
+    this.veil = h('div', { class: 'fade-veil' }, this.veilText);
+    this.uiRoot.append(this.hud.el, this.liftHud.el, this.liftHud.badge, this.board.el, this.board.chip, this.menus.root, this.debugEl, this.veil);
+    this.board.setCollapsed(this.settings.boardCollapsed);
+    this.board.render();
+  }
+
+  // ======================================================== settings
+  applySettings(initial = false) {
+    const s = this.settings;
+    if (initial && s.qualityAuto) s.quality = detectQuality();
+    setLang(s.lang);
+    const q = QUALITY[s.quality];
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, q.pixelRatio));
+    this.day.setShadows(q.shadows, q.shadowSize, q.shadowRange);
+    this.renderer.shadowMap.enabled = q.shadows;
+    this.terrain.lodDistances = q.terrainLod;
+    this.forest.hiDist = q.treeHiDist;
+    this.forest.drawDist = q.treeDrawDist;
+    this.forest.farTrees = q.farTrees;
+    this.forest.forceRefresh();
+    this.particles.scale = q.particles;
+    this.useBloom = q.bloom;
+    this.rig.baseFov = s.fov;
+    this.rig.reduceMotion = s.reduceMotion;
+    this.hud.imperial = s.units === 'imperial';
+    this.applyAudio();
+    saveSettings(s);
+    this.board.render();
+    this.onResize();
+  }
+
+  private applyAudio() {
+    const s = this.settings;
+    this.audio.setVolumes({ master: s.master, sfx: s.sfx, ambience: s.ambience, music: s.music }, s.musicOn);
+  }
+
+  private onResize() {
+    const w = window.innerWidth;
+    const hh = window.innerHeight;
+    this.renderer.setSize(w, hh);
+    this.rig.camera.aspect = w / hh;
+    this.rig.camera.updateProjectionMatrix();
+    this.particles?.setViewport(hh);
+    this.composer?.setSize(w, hh);
+    this.composer?.setPixelRatio(this.renderer.getPixelRatio());
+  }
+
+  // ======================================================== loop
+  start() {
+    this.goTitle();
+    const loop = () => {
+      requestAnimationFrame(loop);
+      this.frame();
+    };
+    requestAnimationFrame(loop);
+  }
+
+  private frame() {
+    const now = performance.now();
+    let dt = (now - this.last) / 1000;
+    this.last = now;
+    if (dt > 0.1) dt = 0.1;
+    this.fpsAcc += dt;
+    this.fpsFrames++;
+    if (this.fpsAcc > 0.5) {
+      this.fps = this.fpsFrames / this.fpsAcc;
+      this.fpsAcc = 0;
+      this.fpsFrames = 0;
+      this.watchPerf();
+    }
+    this.input.poll();
+    this.handleGlobalKeys();
+    const frozen = this.paused || this.mapOpen || this.photo || this.menuBlocks();
+    if (this.photo) this.updatePhoto(dt);
+    else if (!frozen) {
+      this.simTime += dt;
+      switch (this.state) {
+        case 'title':
+          this.updateTitle(dt);
+          break;
+        case 'skiing':
+          this.updateSkiing(dt);
+          break;
+        case 'boarding':
+          this.updateBoarding(dt);
+          break;
+        case 'lift':
+          this.updateLift(dt);
+          break;
+        default:
+          this.updateIdle(dt);
+      }
+    }
+    this.updateWorldVisuals(dt, frozen);
+    this.render();
+    this.board.syncHeld();
+    this.input.endFrame();
+  }
+
+  /** in results / summary we still render, but the sim should idle */
+  private menuBlocks() {
+    return false;
+  }
+
+  private watchPerf() {
+    if (!this.settings.qualityAuto || this.state !== 'skiing' || this.paused) return;
+    this.perfWatch += 0.5;
+    if (this.perfWatch < 3) return; // let things warm up
+    this.perfSamples.push(this.fps);
+    if (this.perfSamples.length >= 8) {
+      const avg = this.perfSamples.reduce((a, b) => a + b, 0) / this.perfSamples.length;
+      this.perfSamples = [];
+      const i = QUALITY_ORDER.indexOf(this.settings.quality);
+      if (avg < 38 && i > 0) {
+        this.settings.quality = QUALITY_ORDER[i - 1];
+        this.applySettings();
+        this.hud.toast(`${t('settings.quality')}: ${t('settings.' + this.settings.quality)}`);
+      }
+    }
+  }
+
+  private boardCtx(): BoardCtx {
+    if (this.photo) return 'photo';
+    if (this.paused || this.mapOpen || this.state === 'title' || this.state === 'summary' || this.state === 'results') return 'menu';
+    if (this.state === 'lift' || this.state === 'boarding') return 'lift';
+    return 'skiing';
+  }
+
+  private handleGlobalKeys() {
+    const inp = this.input;
+    const ctx = this.boardCtx();
+    inp.context = ctx;
+    this.board.setContext(ctx);
+    if (inp.pressed('board')) this.board.toggle();
+    if (inp.pressed('music')) {
+      this.settings.musicOn = !this.settings.musicOn;
+      this.applySettings();
+      this.hud.toast(t(this.settings.musicOn ? 'toast.music.on' : 'toast.music.off'));
+    }
+    if (inp.pressed('debug')) {
+      this.debug = !this.debug;
+      this.debugEl.classList.toggle('hidden', !this.debug);
+    }
+    if (this.photo) {
+      if (inp.pressed('photo') || inp.pressed('back')) this.exitPhoto();
+      else if (inp.pressed('photoSave')) this.savePhoto();
+      return;
+    }
+    if (this.mapOpen) {
+      if (inp.pressed('map') || inp.pressed('back')) this.closeMap();
+      return;
+    }
+    if (ctx === 'menu') {
+      if (inp.pressed('up')) this.menus.nav('up');
+      if (inp.pressed('down')) this.menus.nav('down');
+      if (inp.pressed('confirm')) {
+        if (!this.menus.nav('confirm') && this.state === 'results') this.retry();
+      }
+      if (inp.pressed('back')) this.menus.nav('back');
+      else if (inp.pressed('pause') && this.paused) this.resume();
+      if (this.state === 'results' && inp.pressed('restart')) this.retry();
+      return;
+    }
+    // gameplay contexts
+    if (inp.pressed('pause')) {
+      this.pause();
+      return;
+    }
+    if (inp.pressed('map')) {
+      this.openMap();
+      return;
+    }
+    if (inp.pressed('photo')) {
+      this.enterPhoto();
+      return;
+    }
+    if (inp.pressed('camera')) {
+      if (ctx === 'lift') {
+        this.rig.liftCam = LIFT_CAMS[(LIFT_CAMS.indexOf(this.rig.liftCam) + 1) % LIFT_CAMS.length];
+        this.rig.lookYaw = 0;
+        this.rig.lookPitch = 0;
+        this.hud.toast(t('cam.' + this.rig.liftCam));
+      } else {
+        this.rig.skiCam = SKI_CAMS[(SKI_CAMS.indexOf(this.rig.skiCam) + 1) % SKI_CAMS.length];
+        this.rig.reset();
+        this.hud.toast(t('cam.' + this.rig.skiCam));
+      }
+    }
+    if (ctx === 'lift') {
+      if (inp.pressed('liftSpeed')) this.cycleLiftSpeed();
+      if (inp.pressed('skip')) this.skipLift();
+      if (inp.pressed('getOff')) this.toggleGetOff();
+    } else {
+      if (inp.pressed('restart')) this.restartRun();
+      else if (inp.pressed('respawn')) this.respawn();
+    }
+  }
+
+  // ======================================================== title
+  goTitle() {
+    this.saveLifetime();
+    this.state = 'title';
+    this.mode = 'none';
+    this.paused = false;
+    this.mapOpen = false;
+    this.endSchoolUi();
+    this.clearRunState();
+    this.hud.clearTransient();
+    this.hud.showSkiing(false);
+    this.hud.setTimer(null);
+    this.hud.setClock(null);
+    this.hud.setRoute(null);
+    this.liftHud.show(false);
+    this.model.root.visible = false;
+    this.ghostModel.root.visible = false;
+    this.ai.setVisible(true);
+    this.liftMult = 1;
+    this.weather = 'bluebird';
+    this.day.setWeather('bluebird');
+    this.applyWeatherFx();
+    this.clock = 16 * 60 + 52;
+    this.day.setTime(this.clock);
+    this.props.setWindowGlow(0.8);
+    this.showTitleMenu();
+    this.audio.setPaused(false);
+  }
+
+  private showTitleMenu() {
+    this.menuScreen = 'title';
+    this.menus.title(
+      () => this.menus.settings(() => this.showTitleMenu()),
+      () => this.menus.stats(() => this.showTitleMenu()),
+    );
+  }
+
+  private updateTitle(dt: number) {
+    const u = (this.simTime * 0.006) % 1;
+    const p = this.flyCurve.getPointAt(u);
+    const l = this.flyLook.getPointAt(u);
+    const g = this.world.hf.height(p.x, p.z);
+    if (p.y < g + 25) p.y = g + 25;
+    this.rig.set(p, l, 58);
+    for (const lift of this.lifts) lift.update(dt);
+    this.ai.update(dt, p);
+  }
+
+  private updateIdle(dt: number) {
+    for (const lift of this.lifts) lift.update(dt);
+    this.ai.update(dt, this.rig.camera.position);
+    // keep the skier settled where it is (finish area etc.)
+    if (this.state === 'results' || this.state === 'summary') {
+      const inp: SkierInput = { steer: 0, push: false, brake: true, tuck: false, jumpHeld: false };
+      this.acc += dt;
+      while (this.acc >= STEP) {
+        this.prevPos.copy(this.curPos);
+        this.body.step(STEP, inp, this.env);
+        this.curPos.set(this.body.pos.x, this.body.pos.y, this.body.pos.z);
+        this.acc -= STEP;
+      }
+      this.body.events.length = 0;
+      this.placeModel(this.acc / STEP);
+      this.rig.orbit(dt, this.renderPos, this.body.yaw + Math.sin(this.simTime * 0.15) * 0.8, 15, 6);
+    }
+  }
+
+  // ======================================================== modes
+  private beginMode(mode: Mode) {
+    this.boostSmooth = 0;
+    this.body.boostTime = 0;
+    this.rig.boost = 0;
+    this.hud.setBoost(null, false);
+    this.menus.close();
+    this.menuScreen = 'none';
+    this.mode = mode;
+    this.paused = false;
+    this.mapOpen = false;
+    this.clearRunState();
+    this.tracks.clear();
+    this.hud.clearTransient();
+    this.model.root.visible = true;
+    this.liftHud.show(false);
+    this.ghostModel.root.visible = false;
+    this.ai.setVisible(mode === 'free' || mode === 'school');
+    this.rig.reset();
+    this.audio.setPaused(false);
+  }
+
+  private clearRunState() {
+    this.timer = null;
+    this.timedRoute = null;
+    this.freeTimerValid = false;
+    this.countdown = 0;
+    this.finishedAt = -1;
+    this.boarding = null;
+    if (this.ride) this.ride.lift.playerChair = -1;
+    this.ride = null;
+    this.ghostFrames = null;
+    this.daily = null;
+    this.school = null;
+    this.endSchoolUi();
+  }
+
+  private chosenWeather(): WeatherId {
+    const w = this.settings.weather;
+    if (w === 'random') {
+      const r = Math.random();
+      return r < 0.5 ? 'bluebird' : r < 0.75 ? 'fog' : 'snow';
+    }
+    return w;
+  }
+
+  private setConditions(weather: WeatherId, minutes: number) {
+    this.weather = weather;
+    this.day.setWeather(weather);
+    this.clock = minutes;
+    this.day.setTime(minutes);
+    this.applyWeatherFx();
+  }
+
+  private applyWeatherFx() {
+    const w = this.day.weather;
+    this.snow.intensity = w.snowfall;
+    this.fogBank.amount = w.valleyFog;
+    terrainUniforms.uSparkle.value = w.snowfall ? 0.2 : 1;
+    terrainUniforms.uSnowCover.value = w.snowfall ? 1 : 0;
+  }
+
+  startFreeRide(skipSchool = false) {
+    const flags = store.flags();
+    if (!flags.schoolDone && !skipSchool) {
+      this.startSchool();
+      return;
+    }
+    this.beginMode('free');
+    this.dayStats = emptyDay();
+    this.vertSinceLift = 0;
+    this.lastRunAnnounced = false;
+    this.closedToastShown = false;
+    this.dayEnding = false;
+    this.continueUp = true;
+    this.setConditions(this.chosenWeather(), DAY.freeRideStart);
+    this.unloadAt(this.lifts[1], true);
+    this.hud.toast(t('toast.welcome', { t: this.clockText() }), 3200);
+    this.hud.toast(t('toast.closing'), 3200);
+  }
+
+  startSchool() {
+    this.beginMode('school');
+    this.dayStats = emptyDay();
+    this.vertSinceLift = 0;
+    this.lastRunAnnounced = false;
+    this.closedToastShown = false;
+    this.dayEnding = false;
+    this.continueUp = true;
+    this.setConditions('bluebird', DAY.liftsOpen);
+    const r = this.routeById('practice');
+    const p = r.pointAt(6);
+    this.spawn(p.x, p.z, Math.atan2(p.tx, p.tz), 0);
+    this.setCheckpoint(p.x, p.z, Math.atan2(p.tx, p.tz), 3, 6);
+    this.school = { step: 0, done: SCHOOL_STEPS.map(() => false), left: 0, right: 0, tuck: 0, wasFast: false, pushes: 0, good: 0 };
+    this.renderSchoolCard();
+  }
+
+  startTimeTrial(routeId: string, daily: DailySpec | null = null) {
+    this.beginMode(daily ? 'daily' : 'tt');
+    this.ttRouteId = routeId;
+    this.daily = daily;
+    const r = this.routeById(routeId);
+    const tm = r.def.timing!;
+    if (daily) this.setConditions(daily.weather, daily.minutes);
+    else this.setConditions(this.chosenWeather(), 11 * 60 + 30);
+    const startS = (daily ? daily.startT : tm.start) * r.length;
+    const finishS = tm.finish * r.length;
+    const course: CourseTiming = {
+      startS,
+      finishS,
+      splits: tm.splits.map((f) => f * r.length).filter((s) => s > startS + 30 && s < finishS - 20),
+      gates: r.gates.filter((g) => g.s > startS + 20).map((g) => ({ s: g.s, offset: g.offset, width: g.width })),
+    };
+    const frac = (finishS - startS) / (finishS - tm.start * r.length);
+    this.medals = {
+      bronze: tm.medals.bronze * frac, silver: tm.medals.silver * frac, gold: tm.medals.gold * frac, record: tm.medals.record * frac,
+    };
+    this.timer = new RunTimer(course);
+    this.timedRoute = r;
+    const key = this.bestKey();
+    this.bestRecord = store.bests()[key] ?? null;
+    this.ghostFrames = store.ghost(key);
+    this.ghostRec.reset();
+    const p = r.pointAt(startS + 1.5);
+    const yaw = Math.atan2(p.tx, p.tz);
+    this.spawn(p.x, p.z, yaw, 0);
+    this.setCheckpoint(p.x, p.z, yaw, this.world.routes.indexOf(r), startS + 1.5);
+    this.countdown = 3.6;
+    this.runClock = 0;
+    this.hud.center(t('tt.countdown'), t(r.def.nameKey), 900);
+  }
+
+  startDaily() {
+    const spec = dailySpec(todayKey());
+    this.startTimeTrial(spec.route, spec);
+  }
+
+  private bestKey() {
+    return this.daily ? `daily.${this.daily.date}` : this.ttRouteId;
+  }
+
+  private retry() {
+    if (this.mode === 'daily' && this.daily) this.startTimeTrial(this.daily.route, this.daily);
+    else this.startTimeTrial(this.ttRouteId);
+  }
+
+  private routeById(id: string): Route {
+    return this.world.routes.find((r) => r.def.id === id)!;
+  }
+
+  // ======================================================== skiing
+  private spawn(x: number, z: number, yaw: number, speed: number) {
+    this.state = 'skiing';
+    this.body.place(x, z, yaw, this.env, speed);
+    this.curPos.set(this.body.pos.x, this.body.pos.y, this.body.pos.z);
+    this.prevPos.copy(this.curPos);
+    this.renderPos.copy(this.curPos);
+    this.acc = 0;
+    this.crashHandled = false;
+    this.tracks.break();
+    this.hints.fill(-1);
+    this.updateProjections(true);
+    this.profile = [];
+    this.profileDist = 0;
+    this.lastProfilePos.copy(this.curPos);
+    this.hud.showSkiing(true);
+    this.rig.reset();
+    this.terrain.warm(this.curPos);
+    this.model.root.visible = true;
+  }
+
+  private setCheckpoint(x: number, z: number, yaw: number, route: number, s: number) {
+    this.checkpoint = { x, z, yaw, route, s };
+  }
+
+  respawn() {
+    if (this.state !== 'skiing' || this.countdown > 0) return;
+    const c = this.checkpoint;
+    this.body.place(c.x, c.z, c.yaw, this.env, 0);
+    this.body.standUp(c.yaw);
+    this.curPos.set(this.body.pos.x, this.body.pos.y, this.body.pos.z);
+    this.prevPos.copy(this.curPos);
+    this.tracks.break();
+    this.hints.fill(-1);
+    this.updateProjections(true);
+    this.crashHandled = false;
+    this.hud.toast(t('hud.respawn'));
+    if (this.mode === 'free') this.freeTimerValid = false;
+    this.rig.reset();
+  }
+
+  restartRun() {
+    if (this.state !== 'skiing') return;
+    if (this.mode === 'tt' || this.mode === 'daily') {
+      this.retry();
+      return;
+    }
+    if (this.mode === 'school') {
+      this.startSchool();
+      return;
+    }
+    // free ride: back to the Olimpia start
+    const r = this.world.routes[0];
+    const p = r.pointAt(4);
+    const yaw = Math.atan2(p.tx, p.tz);
+    this.spawn(p.x, p.z, yaw, 0);
+    this.setCheckpoint(p.x, p.z, yaw, 0, 4);
+    this.freeTimerValid = false;
+    this.hud.toast(t('key.restart'));
+  }
+
+  private readInput(): SkierInput {
+    const inp = this.input;
+    if (this.countdown > 0 || this.state !== 'skiing') return { steer: 0, push: false, brake: false, tuck: false, jumpHeld: false };
+    return {
+      steer: inp.steer(),
+      push: inp.held('push'),
+      brake: inp.held('brake'),
+      tuck: inp.held('tuck'),
+      jumpHeld: inp.held('jump'),
+    };
+  }
+
+  /** the speed burst works in every mode */
+  canBoost() {
+    return true;
+  }
+
+  private updateBoost(dt: number) {
+    const b = this.body;
+    if (this.input.pressed('boost') && this.countdown <= 0 && b.burst()) {
+      this.audio.whoosh();
+      this.rig.addShake(0.12);
+      this.boostSmooth = Math.max(this.boostSmooth, 0.6);
+    }
+    const target = b.boosting ? 1 : 0;
+    this.boostSmooth += (target - this.boostSmooth) * Math.min(1, dt * (target ? 10 : 3));
+    this.rig.boost = this.settings.reduceMotion ? 0 : this.boostSmooth;
+  }
+
+  private updateSkiing(dt: number) {
+    // countdown (time trial)
+    if (this.countdown > 0) {
+      const before = Math.ceil(this.countdown - 0.6);
+      this.countdown -= dt;
+      const after = Math.ceil(this.countdown - 0.6);
+      if (after !== before && after >= 1 && after <= 3) {
+        this.audio.beep(false);
+        this.hud.center(String(after), '', 700);
+      }
+      if (this.countdown <= 0.6 && before >= 1) {
+        // GO
+        this.audio.beep(true);
+        this.hud.center(t('hud.go'), '', 700);
+        this.countdown = 0;
+        if (this.timer) {
+          this.timer.start(0);
+          this.runClock = 0;
+        }
+      }
+      this.placeModel(1);
+      this.rig.skiing(dt, this.skierView(), this.timedRoute, this.proj[0]?.s ?? 0);
+      this.hud.setSpeed(0);
+      this.hud.setAlt(this.body.pos.y);
+      this.hud.setTimer(0);
+      return;
+    }
+
+    this.updateBoost(dt);
+    const input = this.readInput();
+    if (this.input.pressed('push') && this.countdown <= 0) this.body.pushImpulse = 1.6;
+    const slushOn = this.clock > 14 * 60 ? 1 : 0;
+    this.body.slush = slushOn && this.body.pos.y < 1720 ? 1 : 0;
+    terrainUniforms.uSlush.value = THREE.MathUtils.smoothstep(this.clock, 13.5 * 60, 15 * 60);
+    this.acc += dt;
+    let steps = 0;
+    while (this.acc >= STEP && steps < 12) {
+      this.prevPos.copy(this.curPos);
+      const prevY = this.body.pos.y;
+      const px = this.body.pos.x, pz = this.body.pos.z;
+      this.body.step(STEP, input, this.env);
+      this.curPos.set(this.body.pos.x, this.body.pos.y, this.body.pos.z);
+      this.runClock += STEP;
+      this.afterStep(STEP, prevY, px, pz);
+      this.acc -= STEP;
+      steps++;
+      if (this.state !== 'skiing') break;
+    }
+    if (this.state !== 'skiing') return;
+    const alpha = this.acc / STEP;
+    this.placeModel(alpha);
+    this.processEvents();
+    this.handleCrash();
+    this.fxSkiing(dt);
+    this.rig.skiing(dt, this.skierView(), this.curRoute >= 0 ? this.world.routes[this.curRoute] : this.timedRoute, this.curRoute >= 0 ? this.proj[this.curRoute].s : 0);
+
+    // world
+    for (const lift of this.lifts) lift.update(dt);
+    this.ai.update(dt, this.rig.camera.position);
+    if (this.mode === 'free' || this.mode === 'school') this.advanceClock(dt);
+
+    // HUD
+    this.hud.setSpeed(this.body.speed);
+    this.hud.setAlt(this.body.pos.y);
+    const showRoute = this.timedRoute ?? (this.curRoute >= 0 ? this.world.routes[this.curRoute] : null);
+    this.hud.setRoute(showRoute && showRoute.def.showOnMap ? showRoute : null);
+    if (showRoute) {
+      const ri = this.world.routes.indexOf(showRoute);
+      let gs: number | null = null;
+      if (this.ghostFrames && this.timer?.started && !this.timer.finished) {
+        const g = ghostAt(this.ghostFrames, this.runClock);
+        if (g) gs = showRoute.project(g.x, g.z, -1).s;
+      }
+      this.hud.setProgress(this.proj[ri].s, gs);
+    }
+    if (this.timer && this.timer.started && (this.mode !== 'free' || this.freeTimerValid)) this.hud.setTimer(this.timer.elapsed(this.runClock));
+    else this.hud.setTimer(null);
+    if (this.mode === 'free' || this.mode === 'school') {
+      const closing = DAY.liftsClose - this.clock;
+      this.hud.setClock(this.clockText(), closing < 30);
+    } else this.hud.setClock(null);
+    if (this.timer && this.timedRoute === this.world.routes[0] && this.timer.started) {
+      this.props.setClock(formatTime(this.timer.elapsed(this.runClock)));
+    }
+
+    this.updateGhost();
+    this.checkLiftZones();
+    this.updateFreeRide();
+    this.updateSchool(dt);
+    this.updateTTFinish(dt);
+    this.updatePrompts();
+  }
+
+  private skierView() {
+    const b = this.body;
+    return {
+      pos: this.renderPos,
+      vel: new THREE.Vector3(b.vel.x, b.vel.y, b.vel.z),
+      yaw: b.yaw,
+      speed: b.speed,
+      tuck: b.tuckAmt,
+      grounded: b.grounded,
+      crashed: b.crashed,
+    };
+  }
+
+  private collide(x: number, z: number): CollisionResult | null {
+    const hf = this.world.hf;
+    // world bounds
+    const m = 60;
+    if (!hf.inside(x, z, m)) {
+      const cx = Math.max(hf.x0 + m, Math.min(hf.x1 - m, x));
+      const cz = Math.max(hf.z0 + m, Math.min(hf.z1 - m, z));
+      const dx = cx - x, dz = cz - z;
+      const l = Math.hypot(dx, dz) || 1;
+      return { nx: dx / l, nz: dz / l, depth: l, hard: false };
+    }
+    // trees / boulders
+    const list = this.forest.hash.query(x, z, 1.2, this.obstacleBuf);
+    for (const o of list) {
+      const dx = x - o.x, dz = z - o.z;
+      const d = Math.hypot(dx, dz);
+      const r = o.r + 0.35;
+      if (d < r) {
+        const l = d || 1;
+        return { nx: dx / l, nz: dz / l, depth: r - d, hard: true };
+      }
+    }
+    // safety nets on the Olimpia
+    const r0 = this.world.routes[0];
+    const pr = r0.project(x, z, this.hints[0] >= 0 ? this.hints[0] : -1, 40);
+    const prev = this.prevProj[0];
+    if (r0.inRanges(pr.s, r0.def.nets) && pr.dist < 80) {
+      const off = netOffset(r0, pr.s);
+      const ad = Math.abs(pr.d);
+      const wasInside = Math.abs(prev.d) <= off + 0.3;
+      if (wasInside && ad > off - 0.4) {
+        const [rx, rz] = r0.rightAt(pr.idx);
+        const sgn = pr.d > 0 ? -1 : 1;
+        return { nx: rx * sgn, nz: rz * sgn, depth: ad - (off - 0.4), hard: false };
+      }
+    }
+    return null;
+  }
+
+  private updateProjections(full = false) {
+    const x = this.body.pos.x, z = this.body.pos.z;
+    let best = -1;
+    let bestScore = Infinity;
+    this.world.routes.forEach((r, i) => {
+      this.prevProj[i] = { ...this.proj[i] };
+      const p = r.project(x, z, full ? -1 : this.hints[i], 60);
+      // re-acquire with a full search if we drifted far away
+      const pp = p.dist > 120 && !full ? r.project(x, z, -1) : p;
+      this.proj[i] = pp;
+      this.hints[i] = pp.idx;
+      if (full) this.prevProj[i] = { ...pp };
+      const half = r.widthAt(pp.s).width / 2;
+      const score = Math.abs(pp.d) / (half + 4);
+      if (score < 1.15 && pp.dist < 200 && score < bestScore) {
+        bestScore = score;
+        best = i;
+      }
+    });
+    this.curRoute = best;
+  }
+
+  private afterStep(dt: number, prevY: number, px: number, pz: number) {
+    this.updateProjections();
+    const b = this.body;
+    // stats
+    const dxz = Math.hypot(b.pos.x - px, b.pos.z - pz);
+    if (!b.crashed) {
+      this.dayStats.distance += dxz;
+      this.lifetime.distance += dxz;
+    }
+    const drop = prevY - b.pos.y;
+    if (drop > 0) {
+      this.dayStats.vertical += drop;
+      this.lifetime.vertical += drop;
+      this.vertSinceLift += drop;
+    }
+    this.dayStats.skiTime += dt;
+    this.lifetime.skiTime += dt;
+    if (!b.grounded) {
+      this.dayStats.airTime += dt;
+      this.lifetime.airTime += dt;
+    }
+    if (b.speed > this.dayStats.topSpeed) this.dayStats.topSpeed = b.speed;
+    if (b.speed > this.lifetime.topSpeed) this.lifetime.topSpeed = b.speed;
+
+    // checkpoints every 120 m along any route
+    if (this.curRoute >= 0 && b.grounded && !b.crashed) {
+      const ri = this.curRoute;
+      const r = this.world.routes[ri];
+      const p = this.proj[ri];
+      if (Math.abs(p.d) < r.widthAt(p.s).width / 2 - 2) {
+        const mark = Math.floor(p.s / 120);
+        if (mark !== this.lastCheckpointS[ri]) {
+          this.lastCheckpointS[ri] = mark;
+          const c = r.pointAt(mark * 120 + 2);
+          this.setCheckpoint(c.x, c.z, Math.atan2(c.tx, c.tz), ri, mark * 120 + 2);
+        }
+      }
+    }
+
+    // timing
+    if (this.mode !== 'free' && this.timer && this.timedRoute && this.timer.started && !this.timer.finished) {
+      const ri = this.world.routes.indexOf(this.timedRoute);
+      const a = this.prevProj[ri], c = this.proj[ri];
+      if (c.dist < 150 && Math.abs(c.s - a.s) < 30) {
+        const ev = this.timer.update(a.s, c.s, a.d, c.d, this.runClock - dt, this.runClock);
+        this.onTimingEvents(ev);
+      }
+      this.ghostRec.sample(this.runClock, b.pos.x, b.pos.y, b.pos.z, b.yaw, b.tuckAmt, b.lean);
+    }
+    // free ride: auto-time a full Olimpia run
+    if (this.mode === 'free') {
+      const r0 = this.world.routes[0];
+      const a = this.prevProj[0], c = this.proj[0];
+      // riders join the course from the Pomedes station at different points, so the free-ride clock
+      // starts on the traverse at 150 m, below every join point (same line every run)
+      const startS = 150;
+      if (a.s < startS && c.s >= startS && c.s - a.s < 10 && Math.abs(c.d) < 30 && (!this.timer || !this.freeTimerValid || this.timer.finished)) {
+        const tm = r0.def.timing!;
+        this.timer = new RunTimer({
+          startS, finishS: tm.finish * r0.length, splits: tm.splits.map((f) => f * r0.length), gates: [],
+        });
+        this.timer.update(a.s, c.s, a.d, c.d, this.runClock - dt, this.runClock);
+        this.timedRoute = r0;
+        this.freeTimerValid = true;
+      } else if (this.timer && this.freeTimerValid && !this.timer.finished) {
+        if (c.dist > 90) this.freeTimerValid = false;
+        else if (Math.abs(c.s - a.s) < 30) {
+          const ev = this.timer.update(a.s, c.s, a.d, c.d, this.runClock - dt, this.runClock);
+          this.onTimingEvents(ev);
+        }
+      }
+    }
+    // profile samples
+    if (b.pos.x !== this.lastProfilePos.x || b.pos.z !== this.lastProfilePos.z) {
+      const d = Math.hypot(b.pos.x - this.lastProfilePos.x, b.pos.z - this.lastProfilePos.z);
+      if (d > 6) {
+        this.profileDist += d;
+        this.lastProfilePos.set(b.pos.x, b.pos.y, b.pos.z);
+        if (this.profile.length < 2000) this.profile.push({ d: Math.round(this.profileDist), alt: Math.round(b.pos.y), speed: +b.speed.toFixed(1) });
+      }
+    }
+  }
+
+  private onTimingEvents(ev: TimingEvent[]) {
+    const best = this.mode === 'free' ? this.freeBest() : this.bestRecord;
+    for (const e of ev) {
+      if (e.type === 'gate') this.audio.gateClack();
+      else if (e.type === 'miss') {
+        if (this.mode !== 'free') {
+          this.hud.toast(t('hud.missed'));
+          this.audio.splitChime(false);
+        }
+      } else if (e.type === 'split') {
+        const bs = best?.splits?.[e.index];
+        const d = splitDelta(e.time, bs);
+        this.hud.showSplit(`${t('hud.split')} ${e.index + 1}`, e.time, d);
+        this.audio.splitChime(d === null || d <= 0);
+      } else if (e.type === 'finish') {
+        this.onFinish(e.time, e.raw, e.penalty);
+      }
+    }
+  }
+
+  private freeBest(): BestRecord | null {
+    return store.bests()['free.olimpia'] ?? null;
+  }
+
+  private onFinish(time: number, raw: number, penalty: number) {
+    this.audio.beep(true);
+    this.props.setClock(formatTime(time));
+    if (this.mode === 'free') {
+      const prev = this.freeBest();
+      const isBest = !prev || time < prev.time;
+      if (time < this.dayStats.bestOlimpia) this.dayStats.bestOlimpia = time;
+      if (isBest) {
+        const all = store.bests();
+        all['free.olimpia'] = { time, splits: [...(this.timer?.splitTimes ?? [])], date: todayKey() };
+        store.saveBests(all);
+      }
+      this.hud.center(formatTime(time), isBest ? t('hud.newbest') : t('hud.improve'), 3500);
+      this.lifetime.runs++;
+      this.saveProfile();
+      return;
+    }
+    // time trial / daily
+    this.finishedAt = this.simTime;
+    const key = this.bestKey();
+    const prev = this.bestRecord;
+    const isBest = !prev || time < prev.time;
+    const splits = [...(this.timer?.splitTimes ?? [])];
+    if (isBest) {
+      const all = store.bests();
+      all[key] = { time, splits, date: todayKey() };
+      store.saveBests(all);
+      store.saveGhost(key, this.ghostRec.frames);
+    }
+    this.lifetime.runs++;
+    this.saveProfile();
+    this.saveLifetime();
+    const m = medalFor(time, this.medals);
+    this.hud.center(formatTime(time), isBest ? t('hud.newbest') : m ? t('tt.medal.' + m) : t('hud.improve'), 2600);
+    this.pendingResult = {
+      route: this.ttRouteId, time, raw, penalty, missed: this.timer?.missed.length ?? 0,
+      gates: this.timer?.course.gates.length ?? 0, splits, bestBefore: prev, isBest, medals: this.medals,
+    };
+    if (this.daily) {
+      const board = store.daily(this.daily.date);
+      const at = Date.now();
+      board.push({ time, name: this.settings.playerName, at });
+      board.sort((a, b) => a.time - b.time);
+      store.saveDaily(this.daily.date, board.slice(0, 20));
+      this.pendingResult.daily = { date: this.daily.date, board: board.slice(0, 20), myAt: at };
+    }
+  }
+  private pendingResult: ResultData | null = null;
+
+  private updateTTFinish(dt: number) {
+    void dt;
+    if ((this.mode !== 'tt' && this.mode !== 'daily') || this.finishedAt < 0 || !this.pendingResult) return;
+    if (this.simTime - this.finishedAt > 2.8 || (this.body.speed < 2 && this.simTime - this.finishedAt > 1)) {
+      const res = this.pendingResult;
+      this.pendingResult = null;
+      this.state = 'results';
+      this.hud.clearTransient();
+      this.hud.showSkiing(false);
+      this.hud.setTimer(null);
+      this.ghostModel.root.visible = false;
+      this.menus.results(res, () => this.retry(), () => this.menus.runSelect(() => this.goTitle()), () => this.goTitle());
+    }
+  }
+
+  private updateGhost() {
+    const gm = this.ghostModel;
+    if (!this.ghostFrames || !this.timer?.started || this.timer.finished || this.mode === 'free') {
+      gm.root.visible = false;
+      return;
+    }
+    const g = ghostAt(this.ghostFrames, this.runClock);
+    if (!g) {
+      gm.root.visible = false;
+      return;
+    }
+    gm.root.visible = true;
+    const n = this.world.hf.normal(g.x, g.z, new THREE.Vector3());
+    gm.place(new THREE.Vector3(g.x, g.y, g.z), g.yaw, n as THREE.Vector3);
+    gm.pose({ ...DEFAULT_POSE, crouch: 0.25 + g.tuck * 0.75, lean: g.lean });
+  }
+
+  private processEvents() {
+    const b = this.body;
+    for (const e of b.events) {
+      if (e.type === 'land') {
+        if (e.airTime > 0.25) {
+          this.audio.crunch(e.impact);
+          const v = new THREE.Vector3(0, 1, 0);
+          this.particles.emit(this.curPos, v, 3, 18 + e.impact * 3, 0.5, 0.9);
+          if (e.hard) this.rig.addShake(0.5 + e.impact * 0.06);
+          if (!e.hard && e.airTime > 1.0) this.hud.toast(`${t('hud.goodlanding')} · ${t('hud.air')} ${e.airTime.toFixed(1)} s`);
+        }
+      } else if (e.type === 'crash') {
+        this.audio.tumble();
+        this.hud.center(t('hud.crash'), '', 1400);
+        this.dayStats.crashes++;
+        this.lifetime.crashes++;
+        this.rig.addShake(1);
+        this.particles.emit(this.curPos, new THREE.Vector3(b.vel.x * 0.3, 2, b.vel.z * 0.3), 4, 40, 0.6, 1.2);
+        this.tracks.break();
+      } else if (e.type === 'bounce') {
+        this.audio.bump();
+        this.rig.addShake(0.15 + e.strength * 0.03);
+      } else if (e.type === 'getup') {
+        this.hud.center(t('hud.getup'), '', 900);
+      }
+    }
+    b.events.length = 0;
+  }
+
+  private handleCrash() {
+    const b = this.body;
+    if (!b.crashed) {
+      this.crashHandled = false;
+      return;
+    }
+    if (b.crashTime > 1.5 && (b.speed < 2.5 || b.crashTime > 4) && !this.crashHandled) {
+      this.crashHandled = true;
+      const hf = this.world.hf;
+      const near = this.curRoute >= 0;
+      const bad = hf.surfaceAt(b.pos.x, b.pos.z) === SURF_ROCK || hf.slopeDeg(b.pos.x, b.pos.z) > 38 || !near;
+      if (bad) {
+        const c = this.checkpoint;
+        b.place(c.x, c.z, c.yaw, this.env, 0);
+        b.standUp(c.yaw);
+        this.curPos.set(b.pos.x, b.pos.y, b.pos.z);
+        this.prevPos.copy(this.curPos);
+        this.hints.fill(-1);
+        this.updateProjections(true);
+        if (this.mode === 'free') this.freeTimerValid = false;
+      } else {
+        const r = this.world.routes[this.curRoute];
+        const p = r.pointAt(this.proj[this.curRoute].s);
+        b.standUp(Math.atan2(p.tx, p.tz));
+      }
+    }
+  }
+
+  private placeModel(alpha: number) {
+    this.renderPos.lerpVectors(this.prevPos, this.curPos, Math.min(1, alpha));
+    const b = this.body;
+    const n = this.world.hf.normal(this.renderPos.x, this.renderPos.z, new THREE.Vector3()) as THREE.Vector3;
+    const yaw = b.crashed ? Math.atan2(b.vel.x, b.vel.z) || b.yaw : b.yaw;
+    this.model.place(this.renderPos, yaw, n, b.grounded ? 0.65 : 0.2);
+    this.airSmooth += ((b.grounded ? 0 : 1) - this.airSmooth) * 0.15;
+    if (b.pushing > 0.1) this.pushPhase += 0.12;
+    const p = this.pose;
+    p.crouch = 0.22 + b.tuckAmt * 0.78;
+    p.lean = b.lean;
+    p.edge = b.edgeDeg;
+    p.plow = b.braking * (1 - b.hockey);
+    p.hockey = b.hockey;
+    p.push = b.pushing;
+    p.pushPhase = this.pushPhase;
+    p.air = this.airSmooth;
+    p.airPitch = b.grounded ? 0 : b.airPitch;
+    p.tumble = b.crashed ? 1 : 0;
+    p.tumbleT = b.crashTime;
+    p.getUp = Math.max(0, b.gettingUp / 0.9);
+    p.seated = 0;
+    p.compress = b.compress;
+    this.model.pose(p);
+  }
+
+  private fxSkiing(dt: number) {
+    const b = this.body;
+    const pos = this.renderPos;
+    if (b.grounded && !b.crashed && b.speed > 1) {
+      this.tracks.add(pos, b.yaw, 0.08 + b.skid * 0.22 + b.hockey * 0.3, 0.55 + b.skid * 0.45);
+    } else this.tracks.break();
+    const sp = SURFACE_PROPS[b.surface];
+    // spray from skids / hockey stops
+    const spray = b.grounded && !b.crashed ? b.skid * Math.min(1, b.speed / 15) : 0;
+    if (spray > 0.25 && b.speed > 4) {
+      const side = b.lean >= 0 ? 1 : -1;
+      const rx = Math.cos(b.yaw) * side;
+      const rz = -Math.sin(b.yaw) * side;
+      const v = new THREE.Vector3(b.vel.x * 0.35 + rx * 3, 1.6, b.vel.z * 0.35 + rz * 3);
+      this.particles.emit(pos, v, 2, spray * 60 * dt * (sp.hardness < 0.3 ? 1.6 : 1), 0.35, 0.7);
+    }
+    // powder plume
+    if (b.grounded && b.surface === SURF_POWDER && b.speed > 5 && this.simTime - this.lastSurfaceSpray > 0.03) {
+      this.lastSurfaceSpray = this.simTime;
+      this.particles.emit(pos, new THREE.Vector3(b.vel.x * 0.2, 1.2, b.vel.z * 0.2), 1.5, 2, 0.45, 0.9);
+    }
+    const kmh = b.speed * 3.6;
+    this.streaks.amount = this.settings.reduceMotion
+      ? 0
+      : Math.max(b.tuckAmt * THREE.MathUtils.smoothstep(kmh, 55, 100), this.boostSmooth * THREE.MathUtils.smoothstep(kmh, 15, 50));
+    // boost: snow rooster-tail off the ski tails
+    if (this.boostSmooth > 0.3 && b.grounded && b.speed > 3) {
+      const back = new THREE.Vector3(-b.vel.x * 0.12, 2.2, -b.vel.z * 0.12);
+      this.particles.emit(pos, back, 1.8, 90 * dt * this.boostSmooth, 0.4, 0.8);
+    }
+    this.streaks.update(dt, b.speed);
+  }
+
+  private updatePrompts() {
+    const b = this.body;
+    if (b.crashed) return this.hud.prompt(null);
+    if (!b.grounded && b.airTime > 0.45 && b.airPitch > 0.32) return this.hud.prompt(t('hud.leanfwd'), keyLabel(this.input.bindings.push[0]));
+    if (this.curRoute < 0 && this.mode !== 'free' && this.mode !== 'school') {
+      return this.hud.prompt(t('hud.offcourse'), keyLabel(this.input.bindings.respawn[0]));
+    }
+    // loading zone hint near the bottom stations
+    if (this.mode === 'free' || this.mode === 'school') {
+      for (const l of this.lifts) {
+        const d = Math.hypot(b.pos.x - l.loadZone.x, b.pos.z - l.loadZone.z);
+        if (d < 70) {
+          if (this.mode === 'free' && this.clock >= DAY.liftsClose) return this.hud.prompt(t('lift.closed'));
+          return this.hud.prompt(t('lift.zone'));
+        }
+      }
+    }
+    this.hud.prompt(null);
+  }
+
+  private checkLiftZones() {
+    if (this.mode !== 'free' && this.mode !== 'school') return;
+    const b = this.body;
+    if (b.crashed || !b.grounded) return;
+    for (const l of this.lifts) {
+      const d = Math.hypot(b.pos.x - l.loadZone.x, b.pos.z - l.loadZone.z);
+      if (d < l.loadZone.r && b.speed < 9) {
+        if (this.mode === 'free' && this.clock >= DAY.liftsClose) {
+          if (!this.closedToastShown) {
+            this.closedToastShown = true;
+            this.hud.toast(t('lift.closed'), 3500);
+          }
+          if (l === this.lifts[0]) this.endDay();
+          return;
+        }
+        if (this.mode === 'school' && this.school) {
+          if (l !== this.lifts[0]) continue;
+          this.completeSchool();
+        }
+        this.startBoarding(l);
+        return;
+      }
+    }
+  }
+
+  // ======================================================== free ride day
+  private clockText(m = this.clock) {
+    const hh = Math.floor(m / 60);
+    const mm = Math.floor(m % 60);
+    return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+  }
+
+  private advanceClock(dtReal: number) {
+    this.clock += (dtReal * this.settings.dayPace) / 60;
+  }
+
+  private updateFreeRide() {
+    if (this.mode !== 'free' || this.dayEnding) return;
+    if (this.clock >= DAY.liftsClose && !this.lastRunAnnounced) {
+      this.lastRunAnnounced = true;
+      this.hud.center(t('hud.lastrun'), t('lift.closed'), 3500);
+      this.audio.bell();
+    }
+    if (this.clock >= DAY.liftsClose) {
+      const b = this.body;
+      const bottom = this.lifts[0].bottom;
+      const nearBottom = Math.hypot(b.pos.x - bottom.x, b.pos.z - bottom.z) < 70;
+      const finished = this.timer?.finished && this.freeTimerValid;
+      if ((nearBottom && b.speed < 6) || finished) this.endDay();
+    }
+    if (this.clock >= DAY.hardEnd) this.endDay();
+  }
+
+  endDay() {
+    if (this.dayEnding) return;
+    this.dayEnding = true;
+    this.saveProfile();
+    if (this.vertSinceLift > 80) {
+      this.dayStats.runs++;
+      this.vertSinceLift = 0;
+    }
+    this.lifetime.days++;
+    this.saveLifetime();
+    this.paused = false;
+    this.menus.close();
+    setTimeout(() => {
+      this.state = 'summary';
+      this.hud.clearTransient();
+      this.hud.showSkiing(false);
+      this.hud.setClock(null);
+      this.liftHud.show(false);
+      this.menus.summary(this.dayStats, () => this.startFreeRide(true), () => this.goTitle());
+    }, this.state === 'skiing' ? 1200 : 0);
+  }
+
+  private saveLifetime() {
+    store.saveStats(this.lifetime);
+  }
+
+  private saveProfile() {
+    if (this.profile.length > 15) store.saveLastProfile(this.profile);
+  }
+
+  // ======================================================== ski school
+  private renderSchoolCard() {
+    if (!this.school) return;
+    const s = this.school;
+    const step = s.done.indexOf(false);
+    this.schoolCard?.remove();
+    if (step < 0) return;
+    const key = SCHOOL_STEPS[step];
+    const b = this.input.bindings;
+    const txt = t('school.' + key, {
+      left: keyLabel(b.left[0]), right: keyLabel(b.right[0]), tuck: keyLabel(b.tuck[0]),
+      jump: keyLabel(b.jump[0]), brake: keyLabel(b.brake[0]), push: keyLabel(b.push[0]),
+    });
+    this.schoolCard = h('div', { class: 'school-card glass' },
+      h('div', { class: 'step' }, `${step + 1}/${SCHOOL_STEPS.length}`),
+      h('div', null, h('div', { class: 'txt' }, txt),
+        h('div', { class: 'school-dots' }, s.done.map((d, i) => h('i', { class: d || i === step ? 'on' : '' })))),
+      h('button', { class: 'btn', onclick: () => this.skipSchool() }, t('school.skip')));
+    this.hud.el.appendChild(this.schoolCard);
+  }
+
+  private endSchoolUi() {
+    this.schoolCard?.remove();
+    this.schoolCard = null;
+  }
+
+  private skipSchool() {
+    const f = store.flags();
+    f.schoolDone = true;
+    store.saveFlags(f);
+    this.endSchoolUi();
+    this.startFreeRide(true);
+  }
+
+  private completeSchool() {
+    const f = store.flags();
+    f.schoolDone = true;
+    store.saveFlags(f);
+    this.school = null;
+    this.endSchoolUi();
+    this.mode = 'free';
+    this.hud.center(t('school.done'), '', 2600);
+  }
+
+  private updateSchool(dt: number) {
+    const s = this.school;
+    if (this.mode !== 'school' || !s) return;
+    const b = this.body;
+    const inp = this.input;
+    const step = s.done.indexOf(false);
+    const mark = (i: number) => {
+      if (s.done[i]) return;
+      s.done[i] = true;
+      this.audio.splitChime(true);
+      this.hud.toast(t('school.good'));
+      this.renderSchoolCard();
+    };
+    if (b.speed > 3 && b.grounded) {
+      if (inp.steer() < -0.3) s.left += dt;
+      if (inp.steer() > 0.3) s.right += dt;
+      if (b.tuckAmt > 0.8) s.tuck += dt;
+    }
+    if (s.left > 0.5 && s.right > 0.5) mark(0);
+    if (s.tuck > 1.2) mark(1);
+    if (!b.grounded && b.airTime > 0.3) mark(2);
+    if (b.speed > 4) s.wasFast = true;
+    if (s.wasFast && inp.held('brake') && b.speed < 0.6) mark(3);
+    if (inp.pressed('push') && b.speed < 7) s.pushes++;
+    if (s.pushes >= 3) mark(4);
+    void step;
+  }
+
+  // ======================================================== lifts
+  private canGetOff() {
+    return (this.state === 'lift' || this.state === 'boarding') && this.currentLift() === this.lifts[0] && this.mode === 'free';
+  }
+
+  private currentLift(): Lift | null {
+    return this.ride?.lift ?? this.boarding?.lift ?? null;
+  }
+
+  private toggleGetOff() {
+    if (!this.canGetOff()) return;
+    this.continueUp = !this.continueUp;
+    this.hud.toast(this.continueUp ? t('lift.continue') : t('lift.willgetoff'));
+    this.board.refreshDim();
+  }
+
+  private cycleLiftSpeed() {
+    if (this.state !== 'lift' && this.state !== 'boarding') return;
+    this.liftMult = nextLiftSpeed(this.liftMult);
+    this.hud.toast(t('toast.speed', { x: this.liftMult }));
+  }
+
+  private startBoarding(l: Lift) {
+    if (this.vertSinceLift > 80) {
+      this.dayStats.runs++;
+      if (this.mode === 'free' && !this.freeTimerValid) this.lifetime.runs++;
+      this.vertSinceLift = 0;
+    }
+    this.saveProfile();
+    this.saveLifetime();
+    this.state = 'boarding';
+    this.body.boostTime = 0;
+    this.boostSmooth = 0;
+    this.rig.boost = 0;
+    this.tracks.break();
+    this.hud.clearTransient();
+    this.hud.showSkiing(false);
+    this.hud.setTimer(null);
+    this.timer = null;
+    this.freeTimerValid = false;
+    this.timedRoute = null;
+    this.streaks.amount = 0;
+    this.streaks.update(0, 0);
+    const seat = l.def.seats - 1;
+    const to = new THREE.Vector3();
+    const yaw = l.seatAtS(l.loadS, seat, to);
+    to.y = this.world.hf.height(to.x, to.z);
+    this.boarding = { lift: l, phase: 'glide', t: 0, from: this.curPos.clone(), to, yaw, chair: -1, seat };
+    if (l === this.lifts[0]) this.continueUp = true;
+    this.liftHud.show(true);
+    this.setLiftHudStatic(l);
+    this.board.refreshDim();
+    if (this.settings.autoSkipLifts) this.skipLift();
+  }
+
+  private setLiftHudStatic(l: Lift) {
+    const name = (id: string) => t(LANDMARKS.find((x) => x.id === id)!.nameKey).replace(/^Rifugio |^Schronisko /, '');
+    this.liftHud.setLift(t(l.def.nameKey), t(l.def.typeKey), [
+      { label: name(l.def.bottomStation), f: 0 },
+      { label: name(l.def.topStation), f: 1 },
+    ]);
+  }
+
+  private updateBoarding(dt: number) {
+    const bd = this.boarding!;
+    const l = bd.lift;
+    const mult = this.liftMult;
+    for (const lift of this.lifts) lift.update(dt * (lift === l ? mult : 1));
+    this.ai.update(dt, this.rig.camera.position);
+    if (this.mode === 'free' || this.mode === 'school') this.clock += (dt * mult * this.settings.dayPace) / 60;
+    bd.t += dt * mult;
+    if (bd.phase === 'glide') {
+      const k = Math.min(1, bd.t / 2.2);
+      const e = k * k * (3 - 2 * k);
+      this.curPos.lerpVectors(bd.from, bd.to, e);
+      this.curPos.y = this.world.hf.height(this.curPos.x, this.curPos.z);
+      let dy = bd.yaw - this.body.yaw;
+      while (dy > Math.PI) dy -= Math.PI * 2;
+      while (dy < -Math.PI) dy += Math.PI * 2;
+      this.body.yaw += dy * Math.min(1, dt * 4);
+      if (k >= 1) {
+        bd.phase = 'wait';
+        bd.chair = l.nextChair(1.2).index;
+      }
+      this.hud.prompt(t('lift.boarding'));
+    } else {
+      const ph = ((l.chairPhase(bd.chair) % l.period) + l.period) % l.period;
+      const tl = l.timeAt(l.loadS);
+      const wait = tl - ph;
+      this.hud.prompt(l.def.type === 'fixed' && wait < 4 ? t('lift.boardMoving') : t('lift.boarding'));
+      if (wait <= 0 && wait > -l.period / 2) {
+        this.attachChair(bd);
+        return;
+      }
+    }
+    this.body.pos.x = this.curPos.x;
+    this.body.pos.y = this.curPos.y;
+    this.body.pos.z = this.curPos.z;
+    this.prevPos.copy(this.curPos);
+    this.renderPos.copy(this.curPos);
+    const n = this.world.hf.normal(this.curPos.x, this.curPos.z, new THREE.Vector3()) as THREE.Vector3;
+    this.model.place(this.curPos, this.body.yaw, n);
+    this.model.pose({ ...DEFAULT_POSE, crouch: 0.15 });
+    this.rig.orbit(dt, this.curPos, this.body.yaw, 7.5, 2.8);
+    this.updateLiftHud(l, 0, bd.phase === 'wait' ? Math.max(0, l.timeAt(l.loadS) - (((l.chairPhase(bd.chair) % l.period) + l.period) % l.period)) + l.rideTotal() : l.rideTotal() + 3);
+  }
+
+  private attachChair(bd: Boarding) {
+    const l = bd.lift;
+    this.boarding = null;
+    this.ride = { lift: l, chair: bd.chair, seat: bd.seat, lastS: l.chairS(bd.chair), lastClunk: 0 };
+    l.playerChair = bd.chair;
+    this.state = 'lift';
+    this.hud.prompt(null);
+    this.rig.liftCam = 'chair';
+    this.rig.lookYaw = 0;
+    this.rig.lookPitch = 0;
+    if (l.def.type === 'fixed') {
+      this.audio.clunk();
+      this.rig.bump = 1;
+    } else this.audio.bump();
+  }
+
+  private updateLift(dt: number) {
+    const ride = this.ride!;
+    const l = ride.lift;
+    const mult = this.liftMult;
+    const dl = dt * mult;
+    for (const lift of this.lifts) lift.update(dl);
+    this.ai.update(dl, this.rig.camera.position);
+    if (this.mode === 'free' || this.mode === 'school') this.clock += (dl * this.settings.dayPace) / 60;
+    this.dayStats.liftTime += dl;
+    this.lifetime.liftTime += dl;
+    // seat
+    const pos = new THREE.Vector3();
+    const q = new THREE.Quaternion();
+    l.seatTransform(ride.chair, ride.seat, pos, q);
+    const e = new THREE.Euler().setFromQuaternion(q, 'YXZ');
+    this.model.root.position.copy(pos);
+    this.model.root.quaternion.copy(q);
+    this.model.pose({ ...DEFAULT_POSE, seated: 1 });
+    this.curPos.copy(pos);
+    this.renderPos.copy(pos);
+    this.body.pos.x = pos.x;
+    this.body.pos.y = pos.y;
+    this.body.pos.z = pos.z;
+    // tower bumps
+    const s = l.chairS(ride.chair);
+    for (const ts of l.towerS) {
+      if (ride.lastS < ts && s >= ts) {
+        this.rig.bump = 1;
+        if (this.simTime - ride.lastClunk > 0.25) {
+          ride.lastClunk = this.simTime;
+          this.audio.clunk();
+        }
+      }
+    }
+    ride.lastS = s;
+    this.rig.lift(dt, pos, e.y, l.u, this.input.dragX + this.input.padLookX * 12, this.input.dragY + this.input.padLookY * 12);
+    const remaining = l.remaining(ride.chair);
+    const total = l.rideTotal();
+    const extra = l === this.lifts[0] && this.continueUp && this.mode === 'free' ? 90 + this.lifts[1].rideTotal() + this.lifts[1].interval / 2 : 0;
+    this.updateLiftHud(l, 1 - remaining / total, remaining + extra);
+    if (remaining <= 0.01) this.arrive();
+  }
+
+  private updateLiftHud(l: Lift, progress: number, etaLiftSeconds: number) {
+    const b = this.input.bindings;
+    this.hud.setClock(this.mode === 'free' || this.mode === 'school' ? this.clockText() : null, DAY.liftsClose - this.clock < 30);
+    this.liftHud.update(progress, etaLiftSeconds / this.liftMult, this.liftMult, this.mode === 'free' || this.mode === 'school' ? `🕒 ${this.clockText()}` : '', this.canGetOff(), !this.continueUp,
+      { skip: keyLabel(b.skip[0]), speed: keyLabel(b.liftSpeed[0]), off: keyLabel(b.getOff[0]) });
+    void l;
+  }
+
+  private arrive() {
+    const ride = this.ride!;
+    const l = ride.lift;
+    l.playerChair = -1;
+    this.ride = null;
+    this.audio.bell();
+    const goOn = l === this.lifts[0] && this.continueUp && (this.mode === 'free');
+    if (goOn) {
+      if (this.clock >= DAY.liftsClose) {
+        this.hud.toast(t('lift.closed'), 3500);
+        this.unloadAt(l, false);
+        return;
+      }
+      this.transfer();
+      return;
+    }
+    this.unloadAt(l, false);
+  }
+
+  private transfer() {
+    this.fade(t('lift.transfer'), () => {
+      this.clock += (90 * this.settings.dayPace) / 60;
+      const l2 = this.lifts[1];
+      const z = l2.loadZone;
+      this.curPos.set(z.x, this.world.hf.height(z.x, z.z), z.z);
+      this.body.yaw = l2.yawUp;
+      this.startBoarding(l2);
+    });
+  }
+
+  /** place the skier at the unload ramp of a lift and hand over to skiing */
+  private unloadAt(l: Lift, quiet: boolean) {
+    const p = l.pointAt(l.unloadS);
+    const ux = l.u.x, uz = l.u.y;
+    // step off the chair to the outside of the line, just before the bullwheel
+    const x = p.x - ux * 3 + l.right.x * 3.5, z = p.z - uz * 3 + l.right.y * 3.5;
+    // head toward the natural next run
+    let target: [number, number];
+    if (l === this.lifts[1]) {
+      const r = this.world.routes[0].pointAt(4);
+      target = [r.x, r.z];
+    } else {
+      const r = this.routeById('red').pointAt(10);
+      target = [r.x, r.z];
+    }
+    const yaw = Math.atan2(target[0] - x, target[1] - z);
+    this.state = 'skiing';
+    this.liftHud.show(false);
+    this.liftMult = 1;
+    this.spawn(x, z, yaw, 5);
+    this.setCheckpoint(x, z, yaw, -1, 0);
+    this.lastCheckpointS.fill(-1);
+    if (!quiet) this.hud.toast(t('lift.arrive'));
+    this.vertSinceLift = 0;
+  }
+
+  skipLift() {
+    if ((this.state !== 'lift' && this.state !== 'boarding') || this.skipping) return;
+    const l = this.currentLift()!;
+    let remaining: number;
+    if (this.ride) remaining = l.remaining(this.ride.chair);
+    else remaining = l.interval / 2 + l.rideTotal();
+    const chain = l === this.lifts[0] && this.continueUp && this.mode === 'free' && this.clock < DAY.liftsClose;
+    if (chain) remaining += 90 + this.lifts[1].interval / 2 + this.lifts[1].rideTotal();
+    this.skipping = true;
+    this.audio.whoosh();
+    this.fade('', () => {
+      this.skipping = false;
+      if (this.mode === 'free' || this.mode === 'school') this.clock += clockMinutesFor(remaining, this.settings.dayPace);
+      for (const lift of this.lifts) lift.update(remaining);
+      this.dayStats.liftTime += remaining;
+      this.lifetime.liftTime += remaining;
+      if (this.ride) this.ride.lift.playerChair = -1;
+      this.ride = null;
+      this.boarding = null;
+      const dest = chain ? this.lifts[1] : l;
+      this.audio.bell();
+      this.unloadAt(dest, false);
+    });
+  }
+
+  private fade(text: string, mid: () => void) {
+    this.veilText.textContent = text;
+    this.veil.classList.add('on');
+    setTimeout(() => {
+      mid();
+      setTimeout(() => this.veil.classList.remove('on'), 250);
+    }, 480);
+  }
+
+  // ======================================================== overlays
+  pause() {
+    if (this.state === 'title' || this.state === 'summary' || this.state === 'results') return;
+    this.paused = true;
+    this.audio.setPaused(true);
+    this.hud.clearCenter();
+    this.menus.pause({
+      resume: () => this.resume(),
+      restart: this.state === 'skiing' ? () => { this.resume(); this.restartRun(); } : null,
+      map: () => { this.resume(); this.openMap(); },
+      settings: () => this.menus.settings(() => this.pause()),
+      endDay: this.mode === 'free' ? () => this.endDay() : null,
+      quit: () => this.goTitle(),
+    });
+  }
+
+  resume() {
+    this.paused = false;
+    this.menus.close();
+    this.audio.setPaused(false);
+    this.last = performance.now();
+  }
+
+  private openMap() {
+    this.mapOpen = true;
+    this.audio.setPaused(true);
+    this.menus.mapOverlay(this.body.pos.x, this.body.pos.z, this.body.yaw, () => this.closeMap());
+  }
+
+  private closeMap() {
+    this.mapOpen = false;
+    this.menus.close();
+    this.audio.setPaused(false);
+    this.last = performance.now();
+  }
+
+  private enterPhoto() {
+    this.photo = true;
+    this.audio.setPaused(true);
+    const cam = this.rig.camera;
+    this.photoCam.pos.copy(cam.position);
+    const e = new THREE.Euler().setFromQuaternion(cam.quaternion, 'YXZ');
+    this.photoCam.yaw = e.y;
+    this.photoCam.pitch = e.x;
+    this.photoState.minutes = this.clock;
+    this.photoState.weather = this.weather;
+    this.hud.el.classList.add('hidden');
+    this.liftHud.el.classList.add('hidden');
+    this.liftHud.badge.classList.add('hidden');
+    this.menus.photo(this.photoState, {
+      time: (m) => { this.photoState.minutes = m; this.day.setTime(m); this.props.setWindowGlow(this.windowGlow(m)); },
+      focus: (f) => { this.photoState.focus = f; },
+      aperture: (a) => { this.photoState.aperture = a; },
+      weather: (w) => { this.day.setWeather(w); this.day.setTime(this.photoState.minutes); this.applyWeatherFx(); },
+      save: () => this.savePhoto(),
+      exit: () => this.exitPhoto(),
+    });
+  }
+
+  private exitPhoto() {
+    this.photo = false;
+    this.input.exitPointerLock();
+    this.menus.close();
+    this.audio.setPaused(false);
+    this.hud.el.classList.remove('hidden');
+    if (this.state === 'lift' || this.state === 'boarding') this.liftHud.el.classList.remove('hidden');
+    this.day.setWeather(this.weather);
+    this.day.setTime(this.clock);
+    this.applyWeatherFx();
+    this.last = performance.now();
+  }
+
+  private updatePhoto(dt: number) {
+    const inp = this.input;
+    const c = this.photoCam;
+    c.yaw -= (inp.dragX + inp.padLookX * 10) * 0.003;
+    c.pitch = THREE.MathUtils.clamp(c.pitch - (inp.dragY + inp.padLookY * 10) * 0.003, -1.4, 1.4);
+    const speed = (inp.held('tuck') ? 60 : 12) * dt;
+    const fwd = new THREE.Vector3(-Math.sin(c.yaw) * Math.cos(c.pitch), Math.sin(c.pitch), -Math.cos(c.yaw) * Math.cos(c.pitch));
+    const right = new THREE.Vector3(Math.cos(c.yaw), 0, -Math.sin(c.yaw));
+    const mv = new THREE.Vector3();
+    if (inp.held('push')) mv.add(fwd);
+    if (inp.held('brake')) mv.sub(fwd);
+    if (inp.held('right')) mv.add(right);
+    if (inp.held('left')) mv.sub(right);
+    if (Math.abs(inp.padStickX) > 0 || Math.abs(inp.padStickY) > 0) mv.addScaledVector(right, inp.padStickX).addScaledVector(fwd, -inp.padStickY);
+    if (inp.held('photoUp')) mv.y += 1;
+    if (inp.held('photoDown')) mv.y -= 1;
+    c.pos.addScaledVector(mv, speed);
+    const g = this.world.hf.height(c.pos.x, c.pos.z);
+    if (c.pos.y < g + 0.5) c.pos.y = g + 0.5;
+    this.rig.set(c.pos, c.pos.clone().add(fwd));
+  }
+
+  private savePhoto() {
+    this.render(true);
+    this.renderer.domElement.toBlob((blob) => {
+      if (!blob) return;
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `schuss-cortina-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}.png`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+      this.hud.toast(t('photo.saved'));
+    }, 'image/png');
+  }
+
+  // ======================================================== world visuals + render
+  private windowGlow(m: number) {
+    return THREE.MathUtils.smoothstep(m, 15.8 * 60, 17.2 * 60);
+  }
+
+  private updateWorldVisuals(dt: number, frozen: boolean) {
+    const cam = this.rig.camera.position;
+    if (!this.photo && this.state !== 'title') {
+      this.day.setTime(this.clock);
+      this.props.setWindowGlow(this.windowGlow(this.clock));
+    }
+    this.day.follow(this.state === 'title' ? this.rig.camera.position.clone().add(new THREE.Vector3(0, -40, 0)) : this.renderPos);
+    this.terrain.update(cam, 3);
+    this.forest.update(cam);
+    if (!frozen) {
+      this.particles.update(dt);
+      terrainUniforms.uTime.value += dt;
+    }
+    this.particles.setColor(this.day.hemi.groundColor.clone().lerp(new THREE.Color(1, 1, 1), 0.6));
+    // unlit track ribbons follow the scene brightness
+    ((this.tracks.mesh.material as THREE.ShaderMaterial).uniforms.uColor.value as THREE.Color)
+      .copy(this.day.fog.color).multiplyScalar(this.day.weather.snowfall ? 0.78 : 0.62);
+    this.snow.update(frozen ? 0 : dt, cam, new THREE.Vector3(2, 0, 1), this.simTime);
+    // valley fog: thicker scene fog when the camera is inside the bank
+    this.fogBank.update(this.simTime, this.day.sun.color);
+    if (this.day.weather.valleyFog > 0) {
+      const inside = 1 - THREE.MathUtils.smoothstep(cam.y, 1640, 1780);
+      this.day.fog.density = this.day.weather.fogDensity + inside * 0.012;
+    }
+    if (this.state !== 'skiing') this.streaks.amount = 0;
+    this.streaks.update(dt, this.body.speed);
+
+    // audio
+    const b = this.body;
+    let rif = 0;
+    for (const lm of LANDMARKS) {
+      const d = Math.hypot(cam.x - lm.pos[0], cam.z - lm.pos[1]);
+      rif = Math.max(rif, 1 - THREE.MathUtils.smoothstep(d, 40, 160));
+    }
+    const fin = this.props.finishPos;
+    const crowd = this.state === 'skiing' ? 1 - THREE.MathUtils.smoothstep(Math.hypot(cam.x - fin.x, cam.z - fin.z), 30, 220) : 0;
+    const forest = this.state === 'title' ? 0.3 : 1 - THREE.MathUtils.smoothstep(cam.y, 1900, 2100);
+    this.audio.update(dt, {
+      speed: b.speed,
+      skid: b.skid + b.hockey,
+      hardness: SURFACE_PROPS[b.surface]?.hardness ?? 0.5,
+      powder: b.surface === SURF_POWDER,
+      airborne: !b.grounded,
+      skiing: this.state === 'skiing' && !frozen && this.countdown <= 0,
+      onLift: this.state === 'lift' && !frozen,
+      forest,
+      rifugio: rif,
+      crowd,
+    });
+
+    if (this.debug) {
+      const r = this.curRoute >= 0 ? this.world.routes[this.curRoute] : null;
+      this.debugEl.textContent =
+        `fps        ${this.fps.toFixed(0)}\n` +
+        `speed      ${(b.speed * 3.6).toFixed(1)} km/h\n` +
+        `slope      ${b.slopeDeg.toFixed(1)}°\n` +
+        `edge       ${b.edgeDeg.toFixed(1)}°\n` +
+        `surface    ${SURFACE_NAMES[b.surface] ?? '?'}\n` +
+        `grip       ${b.grip.toFixed(2)}\n` +
+        `skid       ${b.skid.toFixed(2)}\n` +
+        `air        ${b.grounded ? '-' : b.airTime.toFixed(2) + ' s'}\n` +
+        `alt        ${b.pos.y.toFixed(0)} m\n` +
+        `pos        ${b.pos.x.toFixed(0)}, ${b.pos.z.toFixed(0)}\n` +
+        `route      ${r ? r.def.id + ' s=' + this.proj[this.curRoute].s.toFixed(0) + ' d=' + this.proj[this.curRoute].d.toFixed(1) : '-'}\n` +
+        `state      ${this.state}/${this.mode}\n` +
+        `quality    ${this.settings.quality}\n` +
+        `draws      ${this.renderer.info.render.calls}  tris ${(this.renderer.info.render.triangles / 1000).toFixed(0)}k`;
+    }
+  }
+
+  private ensureComposer() {
+    if (this.composer) return;
+    const r = this.renderer;
+    const c = new EffectComposer(r);
+    c.addPass(new RenderPass(this.scene, this.rig.camera));
+    this.bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.28, 0.45, 3.2);
+    c.addPass(this.bloom);
+    this.bokeh = new BokehPass(this.scene, this.rig.camera, { focus: 20, aperture: 0.0002, maxblur: 0.012 });
+    c.addPass(this.bokeh);
+    c.addPass(new OutputPass());
+    c.setPixelRatio(r.getPixelRatio());
+    c.setSize(window.innerWidth, window.innerHeight);
+    this.composer = c;
+  }
+
+  private render(force = false) {
+    void force;
+    const dof = this.photo && this.photoState.aperture > 0;
+    if (this.useBloom || dof) {
+      this.ensureComposer();
+      this.bloom!.enabled = this.useBloom;
+      this.bokeh!.enabled = dof;
+      if (dof) {
+        const u = this.bokeh!.uniforms as unknown as Record<string, { value: number }>;
+        u.focus.value = this.photoState.focus;
+        u.aperture.value = this.photoState.aperture * 0.00004;
+        u.maxblur.value = 0.014;
+      }
+      this.composer!.render();
+    } else {
+      this.renderer.render(this.scene, this.rig.camera);
+    }
+  }
+}
+
+export type { Action };
+export const _routes = ROUTES;
