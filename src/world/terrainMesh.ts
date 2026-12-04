@@ -12,6 +12,8 @@ export const terrainUniforms = {
   uSlush: { value: 0 },
   uSparkle: { value: 1 },
   uSnowCover: { value: 0 },
+  uAltShift: { value: 0 },
+  uRockTint: { value: new THREE.Color(1, 1, 1) },
 };
 
 export function createTerrainMaterial(): THREE.MeshStandardMaterial {
@@ -45,6 +47,8 @@ export function createTerrainMaterial(): THREE.MeshStandardMaterial {
         uniform float uSlush;
         uniform float uSparkle;
         uniform float uSnowCover;
+        uniform float uAltShift;
+        uniform vec3 uRockTint;
         varying vec4 vData;
         varying vec3 vWPos;
         varying vec3 vWNormal;
@@ -96,9 +100,9 @@ export function createTerrainMaterial(): THREE.MeshStandardMaterial {
           snow = mix(snow, groomed, gPiste);
           snow = mix(snow, ice, gIce * (0.55 + 0.25 * n2));
           // slush late in the day, low on the mountain
-          float slushMask = uSlush * smoothstep(1780.0, 1640.0, vWPos.y) * gPiste;
+          float slushMask = uSlush * smoothstep(1780.0, 1640.0, vWPos.y - uAltShift) * gPiste;
           snow = mix(snow, vec3(0.80, 0.80, 0.80), slushMask * 0.55);
-          diffuseColor.rgb = mix(snow, rock, gRock);
+          diffuseColor.rgb = mix(snow, rock * uRockTint, gRock);
         }`,
       )
       .replace(
@@ -106,7 +110,7 @@ export function createTerrainMaterial(): THREE.MeshStandardMaterial {
         `#include <roughnessmap_fragment>
         roughnessFactor = mix(0.78, 0.92, gRock);
         roughnessFactor = mix(roughnessFactor, 0.42, gIce * 0.8);
-        roughnessFactor = mix(roughnessFactor, 0.55, uSlush * smoothstep(1780.0, 1640.0, vWPos.y) * gPiste);`,
+        roughnessFactor = mix(roughnessFactor, 0.55, uSlush * smoothstep(1780.0, 1640.0, vWPos.y - uAltShift) * gPiste);`,
       )
       .replace(
         '#include <normal_fragment_maps>',
@@ -122,7 +126,7 @@ export function createTerrainMaterial(): THREE.MeshStandardMaterial {
         `#include <emissivemap_fragment>
         {
           // enrosadira: pale rock high up glows pink-orange at sunset
-          float high = smoothstep(2250.0, 2900.0, vWPos.y);
+          float high = smoothstep(2250.0, 2900.0, vWPos.y - uAltShift);
           totalEmissiveRadiance += uGlow * (gRock * 0.9 + 0.25) * high;
           // snow sparkle: tiny glints facing the sun
           vec2 cellP = floor(vWPos.xz * 6.0);

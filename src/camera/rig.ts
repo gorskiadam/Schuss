@@ -35,6 +35,8 @@ export class CameraRig {
   lookYaw = 0;
   lookPitch = 0;
   bump = 0;
+  private camOffset = new THREE.Vector3(0, 2, -5);
+  private lookOffset = new THREE.Vector3(0, 1, 3);
   /** 0..1 boost amount: widens the FOV */
   boost = 0;
   private initialized = false;
@@ -73,14 +75,15 @@ export class CameraRig {
     const tuckDrop = s.tuck * 0.55;
     let desired = new THREE.Vector3();
     const target = s.pos.clone();
-    let fov = this.baseFov + Math.min(22, Math.max(0, speedKmh - 30) * 0.2) + this.boost * 10;
+    // a little FOV kick for speed, but keep the skier big on screen at 180 km/h
+    let fov = this.baseFov + Math.min(12, Math.max(0, speedKmh - 30) * 0.1) + this.boost * 5;
     if (this.skiCam === 'chase') {
-      const back = 6.2 + Math.min(2.5, s.speed * 0.04);
+      const back = 4.9 + Math.min(0.8, s.speed * 0.015);
       desired.copy(s.pos).addScaledVector(fwd, -back);
-      desired.y = Math.max(desired.y, s.pos.y) + 2.6 - tuckDrop;
+      desired.y = Math.max(desired.y, s.pos.y) + 2.2 - tuckDrop;
       this.groundClamp(desired, 1.6);
       target.y += 1.1 - tuckDrop * 0.5;
-      target.addScaledVector(fwd, 4);
+      target.addScaledVector(fwd, 3);
     } else if (this.skiCam === 'close') {
       desired.copy(s.pos).addScaledVector(fwd, -3.3);
       desired.y = Math.max(desired.y, s.pos.y) + 1.6 - tuckDrop;
@@ -116,9 +119,13 @@ export class CameraRig {
       desired = s.pos.clone().add(new THREE.Vector3(4, 3, -4));
       this.groundClamp(desired, 2);
     }
+    // smooth the camera's offset from the skier, not its absolute position: no lag at 180 km/h
     const k = this.initialized ? Math.min(1, dt * (this.skiCam === 'helmet' ? 30 : 7)) : 1;
-    this.pos.lerp(desired, k);
-    this.look.lerp(target, this.initialized ? Math.min(1, dt * 12) : 1);
+    this.camOffset.lerp(desired.clone().sub(s.pos), k);
+    this.lookOffset.lerp(target.clone().sub(s.pos), this.initialized ? Math.min(1, dt * 12) : 1);
+    this.pos.copy(s.pos).add(this.camOffset);
+    this.groundClamp(this.pos, 1.0);
+    this.look.copy(s.pos).add(this.lookOffset);
     cam.position.copy(this.pos);
     // shake at high speed
     const shake = this.reduceMotion ? 0 : Math.max(0, speedKmh - 70) / 90 * 0.05 + this.shakeAmp * 0.18;

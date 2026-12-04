@@ -15,7 +15,9 @@ import { Props, netOffset } from '../world/props';
 import { SkiTracks, Particles, Snowfall, Streaks, FogBank } from '../world/fx';
 import { SURF_POWDER, SURF_ROCK, SURFACE_NAMES } from '../world/heightfield';
 import { SkierBody, SURFACE_PROPS, type PhysicsEnv, type CollisionResult, type SkierInput } from '../skier/physics';
-import { SkierModel, DEFAULT_POSE, PLAYER_COLORS, type Pose } from '../skier/model';
+import { SkierModel, DEFAULT_POSE, PLAYER_COLORS, type Pose, type SkierBuild } from '../skier/model';
+import { Wildlife } from '../world/wildlife';
+import type { JumpStats } from '../skier/physics';
 import { GhostRecorder, ghostAt } from '../skier/ghost';
 import { AISkiers } from '../skier/ai';
 import { Lift } from '../lifts/lift';
@@ -32,10 +34,13 @@ import { ShortcutBoard, type BoardCtx } from '../ui/board';
 import { Menus, type DayStats, type ResultData } from '../ui/menus';
 import { t, setLang } from '../ui/i18n';
 import { h } from '../ui/dom';
-import { DAY, LIFTS, LANDMARKS, ROUTES, type WeatherId } from '../data/course';
+import { DAY, LIFTS, LANDMARKS, ROUTES, RESORT, altShift, resortKey, type WeatherId } from '../data/course';
 
 type State = 'title' | 'skiing' | 'boarding' | 'lift' | 'summary' | 'results';
-type Mode = 'none' | 'free' | 'tt' | 'daily' | 'school';
+type Mode = 'none' | 'free' | 'tt' | 'daily' | 'school' | 'park';
+
+/** the player is drawn bigger than life so you can see them at 180 km/h */
+const PLAYER_SCALE = 1.3;
 
 const STEP = 1 / 120;
 const QUALITY_ORDER: Quality[] = ['low', 'medium', 'high', 'ultra'];
@@ -105,7 +110,16 @@ export class Game {
   private veilText!: HTMLElement;
 
   readonly body = new SkierBody();
-  readonly model = new SkierModel(PLAYER_COLORS);
+  model!: SkierModel;
+  wildlife!: Wildlife;
+  /** snow park session score */
+  parkScore = 0;
+  private parkBest = 0;
+  private gateCooldown = 0;
+  /** recent arrow presses for the flip combo (down-up backflip, up-down front flip) */
+  private arrowSeq: { k: 'up' | 'down'; t: number }[] = [];
+  private padFlipPrev = 0;
+  private lastGate: unknown = null;
   ghostModel!: SkierModel;
   private pose: Pose = { ...DEFAULT_POSE };
   private prevPos = new THREE.Vector3();
@@ -225,7 +239,7 @@ export class Game {
     };
 
     // title flyover path (golden hour)
-    const P = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z);
+    const P = (x: number, y: number, z: number) => new THREE.Vector3(x * RESORT.terrain.mirror, y + altShift(), z);
     this.flyCurve = new THREE.CatmullRomCurve3(
       [P(900, 2420, 300), P(520, 2380, -380), P(150, 2400, -860), P(-260, 2430, -980), P(-330, 2480, -560), P(-120, 2240, -60), P(420, 2050, 420), P(1000, 2150, 600)],
       true, 'centripetal',
@@ -269,7 +283,14 @@ export class Game {
     this.scene.add(this.fogBank.group);
     this.ai = new AISkiers(world.hf, world.routes, 9);
     this.scene.add(this.ai.group);
-    this.scene.add(this.model.root);
+    this.setBuild(this.settings.build ?? 'classic');
+    // everything on the course is solid: lift towers, stations, rifugi, arch, grandstands; gates are soft
+    for (const o of this.props.obstacles) this.forest.hash.add(o);
+    for (const l of this.lifts) for (const o of l.obstacles) this.forest.hash.add(o);
+    this.wildlife = new Wildlife(world.hf);
+    this.scene.add(this.wildlife.group);
+    terrainUniforms.uAltShift.value = altShift();
+    terrainUniforms.uRockTint.value.setRGB(...RESORT.terrain.rockTint);
     this.ghostModel = new SkierModel(PLAYER_COLORS, { ghost: true });
     this.ghostModel.root.visible = false;
     this.scene.add(this.ghostModel.root);
@@ -281,6 +302,10 @@ export class Game {
     this.day.setTime(16 * 60 + 52);
     this.terrain.warm(this.flyCurve.getPoint(0));
     window.addEventListener('resize', () => this.onResize());
+    window.addEventListener('keydown', (e) => {
+      if (e.repeat) return;
+      if (e.code === 'ArrowUp' || e.code === 'ArrowDown') this.pushArrow(e.code === 'ArrowUp' ? 'up' : 'down');
+    });
     const startAudio = () => {
       this.audio.start();
       this.applyAudio();
@@ -292,6 +317,21 @@ export class Game {
       if (this.photo && !this.input.pointerLocked) this.input.requestPointerLock();
     });
     progress(1, 'loading.done');
+  }
+
+  /** swap the player's body type (Slim / Classic / Big) */
+  setBuild(b: SkierBuild) {
+    const old = this.model;
+    const m = new SkierModel(PLAYER_COLORS, { build: b });
+    if (old) {
+      m.root.position.copy(old.root.position);
+      m.root.quaternion.copy(old.root.quaternion);
+      m.root.visible = old.root.visible;
+      m.root.scale.copy(old.root.scale);
+      this.scene.remove(old.root);
+    } else m.root.scale.setScalar(PLAYER_SCALE);
+    this.model = m;
+    this.scene.add(m.root);
   }
 
   private buildUi() {
@@ -318,6 +358,17 @@ export class Game {
       startSchool: () => this.startSchool(),
       startTimeTrial: (r) => this.startTimeTrial(r),
       startDaily: () => this.startDaily(),
+      startPark: () => this.startPark(),
+      setResort: (id) => {
+        this.settings.resort = id;
+        saveSettings(this.settings);
+        location.reload();
+      },
+      setBuild: (b) => {
+        this.settings.build = b;
+        saveSettings(this.settings);
+        this.setBuild(b);
+      },
       dailySpec: () => dailySpec(todayKey()),
       click: () => this.audio.click(),
     });
@@ -589,7 +640,76 @@ export class Game {
   }
 
   // ======================================================== modes
+  /** a landmark's display name in this resort (pomedes = top, duca = mid-station, rumerlo = bottom) */
+  placeName(id: 'pomedes' | 'duca' | 'rumerlo'): string {
+    const lm = LANDMARKS.find((l) => l.id === id);
+    return lm ? t(lm.nameKey).replace(/^Rifugio |^Schronisko /, '') : id;
+  }
+
+  private updateWildlife(dt: number) {
+    const b = this.body;
+    const hf = this.world.hf;
+    const onPiste = this.curRoute >= 0 && hf.pisteAt(b.pos.x, b.pos.z) > 0.35;
+    const inForest = !onPiste && b.pos.y < RESORT.terrain.treeline + 60 && hf.surfaceAt(b.pos.x, b.pos.z) !== SURF_ROCK;
+    const ev = this.wildlife.update(dt, {
+      pos: this.renderPos,
+      vel: new THREE.Vector3(b.vel.x, 0, b.vel.z),
+      inForest,
+      safe: onPiste,
+      crashed: b.crashed,
+      height: b.pos.y - hf.height(b.pos.x, b.pos.z),
+    });
+    for (const e of ev) {
+      if (e.type === 'fox-greet') {
+        this.hud.toast(t('fox.greet'), 3200);
+        this.audio.yip();
+      } else if (e.type === 'wolf-greet') {
+        this.hud.toast(t('wolf.greet'), 3500);
+        this.audio.howl();
+      } else if (e.type === 'wolf-chase') {
+        this.hud.center(t('wolf.chase'), t('wolf.chase.sub'), 3200);
+        this.audio.growl();
+        this.rig.addShake(0.3);
+      } else if (e.type === 'wolf-escaped') {
+        this.hud.toast(t('wolf.escaped'), 3000);
+        this.audio.howl();
+      } else if (e.type === 'wolf-caught') {
+        b.crash('wolf');
+        this.audio.growl();
+      }
+    }
+    if (this.wildlife.chasing && !b.crashed) {
+      this.hud.prompt(t('wolf.prompt'));
+      if (Math.random() < dt * 0.4) this.audio.growl();
+    }
+  }
+
+  private updateParkMode() {
+    if (this.mode !== 'park') {
+      this.hud.setScore(null, 0);
+      return;
+    }
+    if (this.parkScore > this.parkBest) {
+      this.parkBest = this.parkScore;
+      const all = store.bests();
+      all[resortKey('park.score')] = { time: this.parkScore, splits: [], date: todayKey() };
+      store.saveBests(all);
+    }
+    this.hud.setScore(this.parkScore, this.parkBest);
+    const ri = this.world.routes.findIndex((r) => r.def.id === 'park');
+    const r = this.world.routes[ri];
+    const pr = this.proj[ri];
+    if (pr && pr.dist < 60 && pr.s > r.length - 22 && !this.body.crashed && !this.skipping) {
+      this.skipping = true;
+      this.fade(t('park.again'), () => {
+        this.skipping = false;
+        this.spawnParkTop();
+      });
+    }
+  }
+
   private beginMode(mode: Mode) {
+    this.wildlife?.reset();
     this.boostSmooth = 0;
     this.body.boostTime = 0;
     this.rig.boost = 0;
@@ -665,7 +785,7 @@ export class Game {
     this.continueUp = true;
     this.setConditions(this.chosenWeather(), DAY.freeRideStart);
     this.unloadAt(this.lifts[1], true);
-    this.hud.toast(t('toast.welcome', { t: this.clockText() }), 3200);
+    this.hud.toast(t('toast.welcome', { t: this.clockText(), place: this.placeName('pomedes') }), 3200);
     this.hud.toast(t('toast.closing'), 3200);
   }
 
@@ -726,8 +846,27 @@ export class Game {
     this.startTimeTrial(spec.route, spec);
   }
 
+  /** Snow Park: kickers, spins, flips and grabs; score every landing */
+  startPark() {
+    this.beginMode('park');
+    this.dayStats = emptyDay();
+    this.setConditions(this.chosenWeather(), 13 * 60);
+    this.parkScore = 0;
+    this.parkBest = (store.bests()[resortKey('park.score')]?.time as number | undefined) ?? 0;
+    this.spawnParkTop();
+    this.hud.center(t('park.title'), t('park.hint'), 3200);
+  }
+
+  private spawnParkTop() {
+    const r = this.routeById('park');
+    const p = r.pointAt(8);
+    const yaw = Math.atan2(p.tx, p.tz);
+    this.spawn(p.x, p.z, yaw, 2);
+    this.setCheckpoint(p.x, p.z, yaw, this.world.routes.indexOf(r), 8);
+  }
+
   private bestKey() {
-    return this.daily ? `daily.${this.daily.date}` : this.ttRouteId;
+    return resortKey(this.daily ? `daily.${this.daily.date}` : this.ttRouteId);
   }
 
   private retry() {
@@ -790,6 +929,12 @@ export class Game {
       this.startSchool();
       return;
     }
+    if (this.mode === 'park') {
+      this.parkScore = 0;
+      this.spawnParkTop();
+      this.hud.toast(t('key.restart'));
+      return;
+    }
     // free ride: back to the Olimpia start
     const r = this.world.routes[0];
     const p = r.pointAt(4);
@@ -810,6 +955,31 @@ export class Game {
       tuck: inp.held('tuck'),
       jumpHeld: inp.held('jump'),
     };
+  }
+
+  private pushArrow(k: 'up' | 'down') {
+    const now = performance.now();
+    this.arrowSeq.push({ k, t: now });
+    if (this.arrowSeq.length > 3) this.arrowSeq.shift();
+    if (this.state !== 'skiing' || this.countdown > 0) return;
+    const n = this.arrowSeq.length;
+    if (n < 2) return;
+    const a = this.arrowSeq[n - 2];
+    const b = this.arrowSeq[n - 1];
+    if (b.t - a.t > 450 || a.k === b.k) return;
+    // down then up = backflip, up then down = front flip
+    if (this.body.startFlip(a.k === 'down' ? -1 : 1, this.env)) {
+      this.audio.whoosh();
+      this.arrowSeq.length = 0;
+    }
+  }
+
+  /** gamepad: flick the right stick down-up / up-down for the same flips */
+  private padFlip() {
+    const y = this.input.padLookY;
+    const dir = y > 0.7 ? 1 : y < -0.7 ? -1 : 0;
+    if (dir !== 0 && dir !== this.padFlipPrev) this.pushArrow(dir > 0 ? 'down' : 'up');
+    this.padFlipPrev = dir;
   }
 
   /** the speed burst works in every mode */
@@ -858,10 +1028,15 @@ export class Game {
     }
 
     this.updateBoost(dt);
+    this.padFlip();
+    // tricks are always on in the Snow Park (charged jumps unlock them everywhere); the park has a speed check
+    this.body.tricksAlways = this.mode === 'park';
+    const onPark = this.curRoute >= 0 && this.world.routes[this.curRoute].def.id === 'park';
+    this.body.softCap = onPark ? 16 : 0;
     const input = this.readInput();
     if (this.input.pressed('push') && this.countdown <= 0) this.body.pushImpulse = 1.6;
     const slushOn = this.clock > 14 * 60 ? 1 : 0;
-    this.body.slush = slushOn && this.body.pos.y < 1720 ? 1 : 0;
+    this.body.slush = slushOn && this.body.pos.y < 1720 + altShift() ? 1 : 0;
     terrainUniforms.uSlush.value = THREE.MathUtils.smoothstep(this.clock, 13.5 * 60, 15 * 60);
     this.acc += dt;
     let steps = 0;
@@ -915,6 +1090,11 @@ export class Game {
     }
 
     this.updateGhost();
+    this.updateWildlife(dt);
+    this.updateParkMode();
+    this.hud.setJumpCharge(this.body.grounded && this.body.jumpHold > 0.35 ? this.body.jumpCharge : null);
+    this.hud.setBalance(this.body.flipActive && !this.body.crashed ? this.body.balance : null);
+    this.gateCooldown = Math.max(0, this.gateCooldown - dt);
     this.checkLiftZones();
     this.updateFreeRide();
     this.updateSchool(dt);
@@ -944,31 +1124,50 @@ export class Game {
       const cz = Math.max(hf.z0 + m, Math.min(hf.z1 - m, z));
       const dx = cx - x, dz = cz - z;
       const l = Math.hypot(dx, dz) || 1;
-      return { nx: dx / l, nz: dz / l, depth: l, hard: false };
+      return { nx: dx / l, nz: dz / l, depth: l, hard: false, kind: 'bounds' };
     }
-    // trees / boulders
-    const list = this.forest.hash.query(x, z, 1.2, this.obstacleBuf);
+    // trees, boulders, towers, buildings, gates
+    const list = this.forest.hash.query(x, z, 7, this.obstacleBuf);
     for (const o of list) {
       const dx = x - o.x, dz = z - o.z;
       const d = Math.hypot(dx, dz);
       const r = o.r + 0.35;
       if (d < r) {
+        // flying over it? (high jumps clear gates and small rocks)
+        const clear = this.body.pos.y - hf.height(x, z);
+        if (o.kind === 'gate') {
+          if (clear > 1.6 || (this.lastGate === o && this.gateCooldown > 0)) continue;
+          this.lastGate = o;
+          this.gateCooldown = 0.6;
+          return { nx: 0, nz: 0, depth: 0, hard: false, kind: 'gate' };
+        }
+        if (o.kind === 'rock' && clear > o.r * 0.9) continue;
+        if (o.kind === 'tree' && clear > 14) continue;
         const l = d || 1;
-        return { nx: dx / l, nz: dz / l, depth: r - d, hard: true };
+        return { nx: dx / l, nz: dz / l, depth: r - d, hard: true, kind: o.kind };
       }
     }
-    // safety nets on the Olimpia
+    // safety nets on the Olimpia: they bounce you back, unless you jump over them (about 2 m clearance)
     const r0 = this.world.routes[0];
     const pr = r0.project(x, z, this.hints[0] >= 0 ? this.hints[0] : -1, 40);
-    const prev = this.prevProj[0];
+    const prev = this.proj[0];
     if (r0.inRanges(pr.s, r0.def.nets) && pr.dist < 80) {
       const off = netOffset(r0, pr.s);
       const ad = Math.abs(pr.d);
-      const wasInside = Math.abs(prev.d) <= off + 0.3;
-      if (wasInside && ad > off - 0.4) {
+      const high = this.body.pos.y - hf.height(x, z) > 1.7;
+      const wasInside = Math.abs(prev.d) <= off;
+      // only when actually at the net line (never yank a skier from far away)
+      if (!high && Math.abs(ad - off) < 3) {
         const [rx, rz] = r0.rightAt(pr.idx);
-        const sgn = pr.d > 0 ? -1 : 1;
-        return { nx: rx * sgn, nz: rz * sgn, depth: ad - (off - 0.4), hard: false };
+        if (wasInside && ad > off - 0.4) {
+          const sgn = pr.d > 0 ? -1 : 1;
+          return { nx: rx * sgn, nz: rz * sgn, depth: ad - (off - 0.4), hard: false, kind: 'net' };
+        }
+        if (!wasInside && Math.abs(prev.d) < off + 8 && ad < off + 0.4) {
+          // coming back from the forest: the net stops you, you have to jump it
+          const sgn = pr.d > 0 ? 1 : -1;
+          return { nx: rx * sgn, nz: rz * sgn, depth: off + 0.4 - ad, hard: false, kind: 'net' };
+        }
       }
     }
     return null;
@@ -1100,7 +1299,7 @@ export class Game {
   }
 
   private freeBest(): BestRecord | null {
-    return store.bests()['free.olimpia'] ?? null;
+    return store.bests()[resortKey('free.olimpia')] ?? null;
   }
 
   private onFinish(time: number, raw: number, penalty: number) {
@@ -1112,7 +1311,7 @@ export class Game {
       if (time < this.dayStats.bestOlimpia) this.dayStats.bestOlimpia = time;
       if (isBest) {
         const all = store.bests();
-        all['free.olimpia'] = { time, splits: [...(this.timer?.splitTimes ?? [])], date: todayKey() };
+        all[resortKey('free.olimpia')] = { time, splits: [...(this.timer?.splitTimes ?? [])], date: todayKey() };
         store.saveBests(all);
       }
       this.hud.center(formatTime(time), isBest ? t('hud.newbest') : t('hud.improve'), 3500);
@@ -1142,11 +1341,11 @@ export class Game {
       gates: this.timer?.course.gates.length ?? 0, splits, bestBefore: prev, isBest, medals: this.medals,
     };
     if (this.daily) {
-      const board = store.daily(this.daily.date);
+      const board = store.daily(resortKey(this.daily.date));
       const at = Date.now();
       board.push({ time, name: this.settings.playerName, at });
       board.sort((a, b) => a.time - b.time);
-      store.saveDaily(this.daily.date, board.slice(0, 20));
+      store.saveDaily(resortKey(this.daily.date), board.slice(0, 20));
       this.pendingResult.daily = { date: this.daily.date, board: board.slice(0, 20), myAt: at };
     }
   }
@@ -1188,24 +1387,29 @@ export class Game {
     const b = this.body;
     for (const e of b.events) {
       if (e.type === 'land') {
+        if (!e.wipeout) this.judgeJump(e.jump, false);
         if (e.airTime > 0.25) {
           this.audio.crunch(e.impact);
           const v = new THREE.Vector3(0, 1, 0);
           this.particles.emit(this.curPos, v, 3, 18 + e.impact * 3, 0.5, 0.9);
           if (e.hard) this.rig.addShake(0.5 + e.impact * 0.06);
-          if (!e.hard && e.airTime > 1.0) this.hud.toast(`${t('hud.goodlanding')} · ${t('hud.air')} ${e.airTime.toFixed(1)} s`);
+
         }
       } else if (e.type === 'crash') {
         this.audio.tumble();
-        this.hud.center(t('hud.crash'), '', 1400);
+        if (e.jump) this.judgeJump(e.jump, true);
+        this.hud.center(e.reason === 'wolf' ? t('wolf.caught') : t('hud.crash'), '', 1600);
         this.dayStats.crashes++;
         this.lifetime.crashes++;
         this.rig.addShake(1);
         this.particles.emit(this.curPos, new THREE.Vector3(b.vel.x * 0.3, 2, b.vel.z * 0.3), 4, 40, 0.6, 1.2);
         this.tracks.break();
       } else if (e.type === 'bounce') {
-        this.audio.bump();
-        this.rig.addShake(0.15 + e.strength * 0.03);
+        if (e.kind === 'gate') this.audio.gateClack();
+        else {
+          this.audio.bump();
+          this.rig.addShake(0.15 + e.strength * 0.03);
+        }
       } else if (e.type === 'getup') {
         this.hud.center(t('hud.getup'), '', 900);
       }
@@ -1223,7 +1427,8 @@ export class Game {
       this.crashHandled = true;
       const hf = this.world.hf;
       const near = this.curRoute >= 0;
-      const bad = hf.surfaceAt(b.pos.x, b.pos.z) === SURF_ROCK || hf.slopeDeg(b.pos.x, b.pos.z) > 38 || !near;
+      // free riding in the forest is fine: only rock faces and cliffs send you back
+      const bad = hf.surfaceAt(b.pos.x, b.pos.z) === SURF_ROCK || hf.slopeDeg(b.pos.x, b.pos.z) > 38 || !hf.inside(b.pos.x, b.pos.z, 80);
       if (bad) {
         const c = this.checkpoint;
         b.place(c.x, c.z, c.yaw, this.env, 0);
@@ -1233,10 +1438,12 @@ export class Game {
         this.hints.fill(-1);
         this.updateProjections(true);
         if (this.mode === 'free') this.freeTimerValid = false;
-      } else {
+      } else if (near) {
         const r = this.world.routes[this.curRoute];
         const p = r.pointAt(this.proj[this.curRoute].s);
         b.standUp(Math.atan2(p.tx, p.tz));
+      } else {
+        b.standUp(b.crashYaw);
       }
     }
   }
@@ -1245,8 +1452,10 @@ export class Game {
     this.renderPos.lerpVectors(this.prevPos, this.curPos, Math.min(1, alpha));
     const b = this.body;
     const n = this.world.hf.normal(this.renderPos.x, this.renderPos.z, new THREE.Vector3()) as THREE.Vector3;
-    const yaw = b.crashed ? Math.atan2(b.vel.x, b.vel.z) || b.yaw : b.yaw;
-    this.model.place(this.renderPos, yaw, n, b.grounded ? 0.65 : 0.2);
+    // during a wipeout keep the heading from the moment of the fall (no jitter as the slide slows)
+    const yaw = b.crashed ? b.crashYaw : b.yaw;
+    this.model.place(this.renderPos, yaw, n, b.crashed ? 0.9 : b.grounded ? 0.65 : 0.2);
+    this.model.root.scale.setScalar(PLAYER_SCALE);
     this.airSmooth += ((b.grounded ? 0 : 1) - this.airSmooth) * 0.15;
     if (b.pushing > 0.1) this.pushPhase += 0.12;
     const p = this.pose;
@@ -1264,7 +1473,47 @@ export class Game {
     p.getUp = Math.max(0, b.gettingUp / 0.9);
     p.seated = 0;
     p.compress = b.compress;
+    p.flip = b.grounded ? 0 : b.flipAngle + (b.flipActive ? b.balance * 0.45 : 0);
+    p.grab = b.grounded ? 0 : b.grabbing;
+    if (b.crashed && b.crashTime < 0.05) {
+      p.tumbleSide = Math.random() < 0.5 ? -1 : 1;
+      p.tumbleTurns = b.crashSpeed > 14 ? 1 : 0;
+    }
     this.model.pose(p);
+  }
+
+  /** Jump judge: 0–3 stars for every real jump (red zero for a wipeout), plus trick points in the park */
+  private judgeJump(j: JumpStats, wipeout: boolean) {
+    if (j.airTime < 0.5 && !wipeout) return;
+    if (j.airTime < 0.3) return;
+    const spinDeg = Math.abs((j.spin * 180) / Math.PI);
+    const spinName = spinDeg >= 150 ? `${Math.round(spinDeg / 180) * 180}` : '';
+    const flipName = j.flips > 0 ? (j.flips > 1 ? `${j.flips}× ${t('trick.frontflip')}` : t('trick.frontflip'))
+      : j.flips < 0 ? (j.flips < -1 ? `${-j.flips}× ${t('trick.backflip')}` : t('trick.backflip')) : '';
+    const grabName = j.grab > 0.25 ? t('trick.grab') : '';
+    const parts = [flipName, spinName, grabName].filter(Boolean);
+    if (j.switchLanding) parts.push(t('trick.switch'));
+    const trick = parts.join(' · ');
+    if (wipeout) {
+      this.hud.showStars(0, t('judge.wipeout'), trick);
+      this.audio.splitChime(false);
+      return;
+    }
+    // style: air + height + distance, tricks on top, then landing quality
+    let score = j.airTime * 1.1 + j.height * 0.22 + j.distance * 0.015;
+    score += Math.floor(spinDeg / 170) * 0.7 + Math.abs(j.flips) * 1.1 + (j.grab > 0.25 ? 0.5 : 0);
+    let stars = score < 1.2 ? 1 : score < 2.3 ? 2 : 3;
+    if (j.impact > 9) stars--;
+    if (j.misalign > 0.45 || j.pitchError > 0.35) stars--;
+    stars = Math.max(1, Math.min(3, stars));
+    const label = t(stars === 3 ? 'judge.3' : stars === 2 ? 'judge.2' : 'judge.1');
+    let pts = 0;
+    if (this.mode === 'park') {
+      pts = Math.round((j.airTime * 120 + j.height * 30 + Math.floor(spinDeg / 170) * 250 + Math.abs(j.flips) * 600 + (j.grab > 0.25 ? 150 : 0) + (j.switchLanding ? 100 : 0)) * (0.5 + stars * 0.5));
+      this.parkScore += pts;
+    }
+    this.hud.showStars(stars, label, trick, pts);
+    this.audio.splitChime(stars >= 2);
   }
 
   private fxSkiing(dt: number) {
@@ -1304,7 +1553,7 @@ export class Game {
     const b = this.body;
     if (b.crashed) return this.hud.prompt(null);
     if (!b.grounded && b.airTime > 0.45 && b.airPitch > 0.32) return this.hud.prompt(t('hud.leanfwd'), keyLabel(this.input.bindings.push[0]));
-    if (this.curRoute < 0 && this.mode !== 'free' && this.mode !== 'school') {
+    if (this.curRoute < 0 && (this.mode === 'tt' || this.mode === 'daily') && !this.wildlife.chasing) {
       return this.hud.prompt(t('hud.offcourse'), keyLabel(this.input.bindings.respawn[0]));
     }
     // loading zone hint near the bottom stations
@@ -1487,7 +1736,7 @@ export class Game {
   private toggleGetOff() {
     if (!this.canGetOff()) return;
     this.continueUp = !this.continueUp;
-    this.hud.toast(this.continueUp ? t('lift.continue') : t('lift.willgetoff'));
+    this.hud.toast(this.continueUp ? t('lift.continue', { top: this.placeName('pomedes') }) : t('lift.willgetoff', { mid: this.placeName('duca') }));
     this.board.refreshDim();
   }
 
@@ -1531,6 +1780,7 @@ export class Game {
   }
 
   private setLiftHudStatic(l: Lift) {
+    this.liftHud.midName = this.placeName('duca');
     const name = (id: string) => t(LANDMARKS.find((x) => x.id === id)!.nameKey).replace(/^Rifugio |^Schronisko /, '');
     this.liftHud.setLift(t(l.def.nameKey), t(l.def.typeKey), [
       { label: name(l.def.bottomStation), f: 0 },
@@ -1577,6 +1827,7 @@ export class Game {
     this.renderPos.copy(this.curPos);
     const n = this.world.hf.normal(this.curPos.x, this.curPos.z, new THREE.Vector3()) as THREE.Vector3;
     this.model.place(this.curPos, this.body.yaw, n);
+    this.model.root.scale.setScalar(1);
     this.model.pose({ ...DEFAULT_POSE, crouch: 0.15 });
     this.rig.orbit(dt, this.curPos, this.body.yaw, 7.5, 2.8);
     this.updateLiftHud(l, 0, bd.phase === 'wait' ? Math.max(0, l.timeAt(l.loadS) - (((l.chairPhase(bd.chair) % l.period) + l.period) % l.period)) + l.rideTotal() : l.rideTotal() + 3);
@@ -1614,6 +1865,7 @@ export class Game {
     l.seatTransform(ride.chair, ride.seat, pos, q);
     const e = new THREE.Euler().setFromQuaternion(q, 'YXZ');
     this.model.root.position.copy(pos);
+    this.model.root.scale.setScalar(1);
     this.model.root.quaternion.copy(q);
     this.model.pose({ ...DEFAULT_POSE, seated: 1 });
     this.curPos.copy(pos);
@@ -1669,7 +1921,7 @@ export class Game {
   }
 
   private transfer() {
-    this.fade(t('lift.transfer'), () => {
+    this.fade(t('lift.transfer', { top: this.placeName('pomedes') }), () => {
       this.clock += (90 * this.settings.dayPace) / 60;
       const l2 = this.lifts[1];
       const z = l2.loadZone;
@@ -1872,7 +2124,7 @@ export class Game {
     // valley fog: thicker scene fog when the camera is inside the bank
     this.fogBank.update(this.simTime, this.day.sun.color);
     if (this.day.weather.valleyFog > 0) {
-      const inside = 1 - THREE.MathUtils.smoothstep(cam.y, 1640, 1780);
+      const inside = 1 - THREE.MathUtils.smoothstep(cam.y - altShift(), 1640, 1780);
       this.day.fog.density = this.day.weather.fogDensity + inside * 0.012;
     }
     if (this.state !== 'skiing') this.streaks.amount = 0;
@@ -1887,7 +2139,7 @@ export class Game {
     }
     const fin = this.props.finishPos;
     const crowd = this.state === 'skiing' ? 1 - THREE.MathUtils.smoothstep(Math.hypot(cam.x - fin.x, cam.z - fin.z), 30, 220) : 0;
-    const forest = this.state === 'title' ? 0.3 : 1 - THREE.MathUtils.smoothstep(cam.y, 1900, 2100);
+    const forest = this.state === 'title' ? 0.3 : 1 - THREE.MathUtils.smoothstep(cam.y, RESORT.terrain.treeline - 200, RESORT.terrain.treeline);
     this.audio.update(dt, {
       speed: b.speed,
       skid: b.skid + b.hockey,

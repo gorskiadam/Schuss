@@ -28,6 +28,15 @@ export class Hud {
   private toasts: HTMLElement;
   private speedBox: HTMLElement;
   private boostBox: HTMLElement;
+  private jumpBox: HTMLElement;
+  private jumpFill: HTMLElement;
+  private scoreChip: HTMLElement;
+  private scoreV: HTMLElement;
+  private scoreBest: HTMLElement;
+  private starsEl: HTMLElement;
+  private balanceEl: HTMLElement;
+  private balanceDot: HTMLElement;
+  private starsTimer = 0;
   private boostFill: HTMLElement;
   private lastBoost = -1;
   imperial = false;
@@ -40,7 +49,17 @@ export class Hud {
     this.altV = h('div', { class: 'alt num' }, '');
     this.boostFill = h('i');
     this.boostBox = h('div', { class: 'hud-boost hidden' }, h('span', null, t('hud.boost')), h('div', { class: 'bar' }, this.boostFill));
-    this.speedBox = h('div', { class: 'hud-speed' }, this.speedV, this.speedU, this.altV, this.boostBox);
+    this.jumpFill = h('i');
+    this.jumpBox = h('div', { class: 'hud-jump hidden' }, h('span', null, t('hud.jump')), h('div', { class: 'bar' }, this.jumpFill));
+    this.speedBox = h('div', { class: 'hud-speed' }, this.speedV, this.speedU, this.altV, this.boostBox, this.jumpBox);
+    this.scoreV = h('div', { class: 'v' }, '0');
+    this.scoreBest = h('div', { class: 'k' });
+    this.scoreChip = h('div', { class: 'hud-chip glass hidden' }, h('div', { class: 'k' }, t('park.score')), this.scoreV, this.scoreBest);
+    this.starsEl = h('div', { class: 'judge hidden' });
+    this.balanceDot = h('i', { class: 'dot' });
+    this.balanceEl = h('div', { class: 'balance hidden' },
+      h('div', { class: 'bl' }, h('span', { class: 'kc' }, 'W'), h('b', null, t('hud.balance')), h('span', { class: 'kc' }, 'S')),
+      h('div', { class: 'track' }, h('i', { class: 'safe' }), this.balanceDot));
     this.timerV = h('div', { class: 'v' }, '0.00');
     this.timerChip = h('div', { class: 'hud-chip glass hidden' }, h('div', { class: 'k' }, t('hud.time')), this.timerV);
     this.clockV = h('div', { class: 'v' }, '08:30');
@@ -57,7 +76,9 @@ export class Hud {
       'div',
       { id: 'hud' },
       this.speedBox,
-      h('div', { class: 'hud-top' }, this.timerChip, this.clockChip),
+      h('div', { class: 'hud-top' }, this.timerChip, this.clockChip, this.scoreChip),
+      this.starsEl,
+      this.balanceEl,
       this.runBox,
       this.profileBox,
       this.splits,
@@ -79,6 +100,49 @@ export class Hud {
       this.speedV.textContent = String(v);
       this.speedU.textContent = this.imperial ? t('hud.speed.mph') : t('hud.speed');
     }
+  }
+
+  /** jump charge while Space is held (null hides it) */
+  setJumpCharge(c: number | null) {
+    this.jumpBox.classList.toggle('hidden', c === null);
+    if (c === null) return;
+    this.jumpFill.style.width = `${Math.round(c * 100)}%`;
+    this.jumpBox.classList.toggle('full', c >= 1);
+  }
+
+  /** flip balance: -1.5..1.5, safe zone +-0.65 (null hides it) */
+  setBalance(v: number | null) {
+    this.balanceEl.classList.toggle('hidden', v === null);
+    if (v === null) return;
+    const f = Math.max(0, Math.min(1, (v + 1.5) / 3));
+    this.balanceDot.style.left = `${(f * 100).toFixed(1)}%`;
+    this.balanceEl.classList.toggle('danger', Math.abs(v) > 0.65);
+  }
+
+  /** Snow Park score (null hides it) */
+  setScore(score: number | null, best: number) {
+    this.scoreChip.classList.toggle('hidden', score === null);
+    if (score === null) return;
+    this.scoreV.textContent = score.toLocaleString('en-US');
+    this.scoreBest.textContent = `${t('park.best')} ${best.toLocaleString('en-US')}`;
+  }
+
+  /** jump judge: 0–3 stars (a single red star for a wipeout) */
+  showStars(stars: number, label: string, trick: string, points = 0) {
+    const row = stars === 0
+      ? [h('span', { class: 'star red' }, '★')]
+      : [1, 2, 3].map((i) => h('span', { class: `star ${i <= stars ? 'on' : ''}` }, '★'));
+    this.starsEl.replaceChildren(
+      h('div', { class: 'stars' }, row),
+      h('div', { class: 'jl' }, label),
+      trick ? h('div', { class: 'jt' }, trick) : '',
+      points > 0 ? h('div', { class: 'jp' }, `+${points.toLocaleString('en-US')}`) : '',
+    );
+    this.starsEl.classList.remove('hidden', 'pop');
+    void this.starsEl.offsetWidth;
+    this.starsEl.classList.add('pop');
+    clearTimeout(this.starsTimer);
+    this.starsTimer = window.setTimeout(() => this.starsEl.classList.add('hidden'), 2600);
   }
 
   /** boost meter: energy 0..1, or null to hide (races) */
@@ -231,6 +295,8 @@ export class LiftHud {
   private offBtn: HTMLButtonElement;
   private skipBtn: HTMLButtonElement;
   private lastMult = 1;
+  /** mid-station name for the get-off button */
+  midName = '';
 
   constructor(cb: LiftHudCallbacks) {
     this.nameEl = h('div', { class: 'name' });
@@ -280,7 +346,7 @@ export class LiftHud {
     this.skipBtn.textContent = `${t('lift.skip')} (${keys.skip})`;
     this.offBtn.classList.toggle('hidden', !canGetOff);
     this.offBtn.classList.toggle('on', willGetOff);
-    this.offBtn.textContent = `${willGetOff ? '✓ ' + t('lift.willgetoff') : t('lift.getoff')} (${keys.off})`;
+    this.offBtn.textContent = `${willGetOff ? '✓ ' + t('lift.willgetoff', { mid: this.midName }) : t('lift.getoff', { mid: this.midName })} (${keys.off})`;
     if (mult !== this.lastMult) {
       this.lastMult = mult;
       this.badge.textContent = `${mult}×`;

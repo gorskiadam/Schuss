@@ -1,5 +1,5 @@
 // Pure terrain generation: macro mountain + Dolomite massifs + noise + Tofanaschuss walls + piste carving.
-import { ROUTES, LIFTS, LANDMARKS, MASSIFS, WORLD } from '../data/course';
+import { ROUTES, LIFTS, LANDMARKS, MASSIFS, WORLD, RESORT } from '../data/course';
 import { Simplex2, clamp, smoothstep, lerp, mulberry32 } from '../core/noise';
 import { Heightfield, SURF_GROOMED, SURF_ICE, SURF_POWDER, SURF_ROCK } from './heightfield';
 import { Route, ROUTE_STEP } from './routes';
@@ -78,8 +78,20 @@ function hermite(keys: Keys) {
   };
 }
 
-const profS = hermite(PROFILE_SCHUSS);
-const profE = hermite(PROFILE_EAST);
+// Profiles are rebuilt for the active resort (altitude shift + vertical scale around the finish).
+let profS = hermite(PROFILE_SCHUSS);
+let profE = hermite(PROFILE_EAST);
+let builtFor = '';
+
+/** rebuild resort-dependent terrain functions; call after selectResort() */
+export function configureTerrain() {
+  if (builtFor === RESORT.id) return;
+  builtFor = RESORT.id;
+  const { dh, vs } = RESORT.terrain;
+  const tf = (k: Keys): Keys => k.map(([z, h]) => [z, 1559 + dh + (h - 1559) * vs]);
+  profS = hermite(tf(PROFILE_SCHUSS));
+  profE = hermite(tf(PROFILE_EAST));
+}
 
 function smax(a: number, b: number, k: number) {
   const h = Math.max(k - Math.abs(a - b), 0) / k;
@@ -109,9 +121,10 @@ const TOWER_RING = (() => {
 
 /** Regional height without massifs. */
 function regional(x: number, z: number): number {
-  const w = smoothstep(150, 450, Math.abs(x + 60));
+  const mirror = RESORT.terrain.mirror;
+  const w = smoothstep(150, 450, Math.abs(x + 60 * mirror));
   const p = lerp(profS(z), profE(z), w);
-  const tilt = -0.04 * clamp(x, -2500, 2500);
+  const tilt = -0.04 * mirror * clamp(x, -2500, 2500);
   // far rolling hills grow away from the ski area
   const r = Math.hypot(x, z);
   const far = smoothstep(1800, 6000, r);
@@ -141,8 +154,22 @@ export function macroHeight(x: number, z: number): number {
       for (const tw of TOWER_RING) {
         const td = Math.hypot(x - (m.a[0] + tw.ox), z - (m.a[1] + tw.oz));
         const tt = td / tw.r + sx2.noise(x / 30, z / 30) * 0.15;
-        if (tt < 1.2) mh = Math.max(mh, lerp(tw.h - (tt * tt) * 12, m.apron - 40, smoothstep(0.8, 1.05, tt)));
+        const th = tw.h - 2361 + m.h;
+        if (tt < 1.2) mh = Math.max(mh, lerp(th - (tt * tt) * 12, m.apron - 40, smoothstep(0.8, 1.05, tt)));
       }
+    } else if (m.shape === 'peak') {
+      // sharp granite pyramid with ridges
+      const apronFade = smoothstep(m.r * 0.9, reach, d);
+      const apronH = lerp(m.apron + (crag - 0.4) * 40, regional(x, z), apronFade);
+      const ridge = sx3.ridged(x / 300, z / 300, 4);
+      const peakH = m.h - (m.h - m.apron) * Math.pow(Math.min(1.4, t), 0.8) + (crag - 0.4) * 140 + (ridge - 0.5) * 160;
+      mh = Math.max(apronH, peakH);
+    } else if (m.shape === 'dome') {
+      // rounded grassy alp
+      const apronFade = smoothstep(m.r * 0.9, reach, d);
+      const apronH = lerp(m.apron, regional(x, z), apronFade);
+      const domeH = m.apron + (m.h - m.apron) * (1 - smoothstep(0, 1.15, t)) + sx2.fbm(x / 400, z / 400, 3) * 40;
+      mh = Math.max(apronH, domeH);
     } else {
       const edge = t + (sx2.noise(x / 260, z / 260) * 0.22 + (crag - 0.4) * 0.28);
       const tower = sx3.ridged(x / 380, z / 380, 3);
@@ -167,6 +194,7 @@ export interface WorldData {
 const yieldFrame = () => new Promise<void>((r) => setTimeout(r, 0));
 
 export async function generateWorld(progress: (f: number, label: string) => void = () => {}): Promise<WorldData> {
+  configureTerrain();
   const cell = WORLD.cell;
   const nx = Math.round(WORLD.width / cell) + 1;
   const nz = Math.round(WORLD.depth / cell) + 1;
@@ -209,7 +237,7 @@ export async function generateWorld(progress: (f: number, label: string) => void
       const mask = smoothstep(0, edge, Math.min(ex, ez));
       let local = 0;
       if (mask > 0) {
-        const rocky = smoothstep(2080, 2380, m);
+        const rocky = smoothstep(RESORT.terrain.treeline - 20, RESORT.terrain.treeline + 280, m);
         const und = sx.fbm(x / 620, z / 620, 4) * 26;
         const rid = (sx.ridged(x / 260, z / 260, 3) - 0.32) * (10 + 30 * rocky);
         const fine = sx2.fbm(x / 70, z / 70, 2) * 2.2;

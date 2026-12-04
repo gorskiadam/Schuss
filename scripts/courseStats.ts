@@ -1,5 +1,9 @@
 // Dev helper: prints route stats (length, vertical, max / avg steepness). Run: npx tsx scripts/courseStats.ts
 import { generateWorld } from '../src/world/terrainGen';
+import { selectResort } from '../src/data/course';
+
+const resort = selectResort(process.argv[3] ?? 'cortina');
+console.log('resort', resort.name);
 
 const t0 = performance.now();
 const w = await generateWorld();

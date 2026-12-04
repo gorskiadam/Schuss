@@ -3,10 +3,10 @@ import { h, svg } from './dom';
 import { t } from './i18n';
 import type { WorldData } from '../world/terrainGen';
 import type { Lift } from '../lifts/lift';
-import { LANDMARKS, MAP_LABELS } from '../data/course';
+import { LANDMARKS, MAP_LABELS, RESORT } from '../data/course';
 import { SURF_ROCK } from '../world/heightfield';
 
-const COLORS: Record<string, string> = { black: '#101214', red: '#E63B2E', blue: '#2A6FF0', practice: '#7fb069' };
+const COLORS: Record<string, string> = { black: '#101214', red: '#E63B2E', blue: '#2A6FF0', practice: '#7fb069', park: '#2ecc71' };
 
 export class TrailMap {
   readonly el: HTMLDivElement;
@@ -72,7 +72,7 @@ export class TrailMap {
       this.svgEl.append(svg('rect', { x: x - 4, y: y - 4, width: 8, height: 8, fill: '#E63B2E', stroke: '#fff', 'stroke-width': 1.5, rx: 2 }));
       const right = x > W * 0.62;
       const label = svg('text', { x: right ? x - 9 : x + 9, y: y + 4, class: 'map-label', 'text-anchor': right ? 'end' : 'start' });
-      label.textContent = `${t(lm.nameKey)} ${lm.altitude} m`;
+      label.textContent = `${t(lm.nameKey)} ${Math.round(world.hf.height(lm.pos[0], lm.pos[1]))} m`;
       this.svgEl.append(label);
     }
     for (const ml of MAP_LABELS) {
@@ -116,9 +116,9 @@ export class TrailMap {
         let r = 236, g = 241, b = 250;
         if (rock) {
           r = 196; g = 186; b = 172;
-        } else if (hgt < 2080 && piste < 0.2) {
+        } else if (hgt < RESORT.terrain.treeline - 20 && piste < 0.2) {
           // forest tint
-          const f = Math.min(1, (2080 - hgt) / 120);
+          const f = Math.min(1, (RESORT.terrain.treeline - 20 - hgt) / 120);
           r = 236 - 120 * f; g = 241 - 95 * f; b = 250 - 120 * f;
         }
         if (piste > 0.3) {

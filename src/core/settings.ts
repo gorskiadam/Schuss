@@ -21,6 +21,8 @@ export interface Settings {
   bindings: Record<string, string[]>;
   playerName: string;
   weather: 'bluebird' | 'snow' | 'fog' | 'random';
+  resort: string;
+  build: 'slim' | 'classic' | 'big';
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -41,6 +43,8 @@ export const DEFAULT_SETTINGS: Settings = {
   bindings: {},
   playerName: '',
   weather: 'bluebird',
+  resort: 'cortina',
+  build: 'classic',
 };
 
 export interface QualityPreset {

@@ -37,12 +37,31 @@ vercel --prod   # production
 
 Or import the repo in the Vercel dashboard: framework **Vite**, build command `npm run build`, output directory `dist`. Any static host works as well (Netlify, GitHub Pages, S3). Asset paths are relative.
 
+## Resorts
+
+Pick the resort on the title screen (the mountain is rebuilt when you switch):
+
+| Resort | Black | Red | Blue |
+| --- | --- | --- | --- |
+| 🇮🇹 Cortina d'Ampezzo | Olimpia delle Tofane | Rumerlo Red | Strada del Rifugio |
+| 🇦🇹 Sölden | Rettenbach Weltcup | Gaislachkogl Rot | Giggijoch Panorama |
+| 🇦🇹 Salzburg | Nordabfahrt | Hochalm Rot | Almweg |
+| 🇦🇹 Saalbach Hinterglemm | Schneekristall Weltcup | Schattberg Rot | Bernkogel |
+| 🇮🇹 Madonna di Campiglio | Canalone Miramonti | Spinale Direttissima | Pradalago |
+| 🇫🇷 Val d'Isère | Face de Bellevarde | Bellevarde Rouge | Solaise Bleue |
+
+Every resort also has a Snow Park and the two-chairlift loop. Layouts are stylized; each has its own altitude, steepness, treeline, rock colour and skyline. Best times, ghosts and daily boards are saved per resort.
+
 ## Game modes
 
 - **Free Ride Day**: starts at Rifugio Pomedes at 08:50. Ski any run, ride the lifts, watch the day clock. Lifts close at 16:30. You get one last run, then a Day Summary.
 - **Olimpia Time Trial**: gated downhill with 4 TV-style splits (green/red against your best), a ghost of your best run, and Bronze / Silver / Gold / Course Record targets. The red and blue runs can be raced too.
 - **Daily Challenge**: same weather, time of day, run and start gate for everyone on a given date (date-seeded). There's a local best-times board (this device only).
 - **Ski School**: runs on your first Free Ride. Five short lessons (carve, tuck, jump, brake, skate) on the practice slope, then the lift. Skippable, and replayable from the title screen.
+- **Snow Park**: a line of kickers with a speed check. Spin, flip and grab, land clean, and stack up points (best score saved per resort).
+- **Free riding everywhere**: in any mode you can mega-jump the safety nets and ski the forest (trees, rocks, lift towers and buildings are solid). Watch for the white fox (friendly) and the white wolf: sometimes it just says hello, usually it chases you. The only escape is back onto the piste, which on the Olimpia means jumping the net again.
+- **Jump judge**: every real jump gets 1–3 stars for air, height, tricks and landing; a wipeout gets a single red star.
+- **Skier**: choose Slim racer, Classic or Big puffy coat on the title screen.
 - **Photo Mode**: free camera, depth of field, time-of-day and weather controls, PNG export.
 
 ## Controls
@@ -57,7 +76,9 @@ A frosted-glass **Shortcut Board** in the bottom-left always lists the keys for 
 | `W` / `↑` | Skate / pole push (below ~25 km/h). Tap to push, hold to keep skating |
 | `S` / `↓` | Brake: snowplow when slow, hockey stop at speed. In the air: lean back |
 | `Shift` (hold) | Tuck: less drag, higher speed, wider turns, less grip |
-| `Space` | Hold to compress, release to pop a jump |
+| `Space` | Tap to hop. Hold for about 2 s (watch the JUMP bar) for a mega jump that clears the safety nets into the forest |
+| `↓` then `↑` (in the air) | **Backflip**. `↑` then `↓` = front flip. Works on any jump; a balance bar appears, keep the dot in the green with `W` (lean forward) / `S` (lean back) or you wipe out on landing. Bigger jumps give more time. Gamepad: flick the right stick down-up / up-down |
+| In the air | `A`/`D` spin, `W`/`S` front/back flip, `Shift` grab. Always on in the Snow Park, and on any charged mega jump |
 | `E` (tap) | Speed burst: each tap gives a quick push (about +20 km/h). Tap as often as you like, taps stack. Works in every mode, up to 180 km/h |
 | `W` in the air | Lean forward (avoid landing in the back seat) |
 | `R` | Respawn at the last checkpoint |

@@ -2,7 +2,7 @@
 import * as THREE from 'three';
 import type { Heightfield } from './heightfield';
 import { SURF_ROCK } from './heightfield';
-import { LIFTS, LANDMARKS } from '../data/course';
+import { LIFTS, LANDMARKS, RESORT } from '../data/course';
 import { Simplex2, mulberry32, smoothstep } from '../core/noise';
 import type { WorldData } from './terrainGen';
 
@@ -10,7 +10,8 @@ export interface Obstacle {
   x: number;
   z: number;
   r: number;
-  kind: 'tree' | 'rock';
+  /** tree / rock / post / building are solid; gate panels are soft slaps */
+  kind: 'tree' | 'rock' | 'post' | 'building' | 'gate';
 }
 
 export class ObstacleHash {
@@ -151,7 +152,8 @@ export class Forest {
     const noise = new Simplex2(77);
     const rnd = mulberry32(1234);
     const CH = 256;
-    const spacing = 8.5;
+    const spacing = 9.5;
+    const T = RESORT.terrain.treeline;
     type Inst = { x: number; y: number; z: number; s: number; rot: number; larch: boolean; rock: boolean };
     const buckets = new Map<string, Inst[]>();
     const avoid: { x: number; z: number; r: number }[] = [];
@@ -168,11 +170,14 @@ export class Forest {
         const h = hf.height(px, pz);
         const dens = noise.fbm(px / 380, pz / 380, 3) * 0.5 + 0.5;
         const clump = noise.noise(px / 60, pz / 60) * 0.5 + 0.5;
-        let p = dens * 0.9 + clump * 0.5 - 0.35;
-        p *= 1 - smoothstep(1980, 2190, h + noise.noise(px / 90, pz / 90) * 60);
+        let p = dens * 0.85 + clump * 0.45 - 0.42;
+        p *= 1 - smoothstep(T - 120, T + 90, h + noise.noise(px / 90, pz / 90) * 60);
+        // open glades so the forest can be skied
+        const glade = noise.noise(px / 140 + 31, pz / 140 - 17);
+        if (glade > 0.25) p *= 0.12;
         // the finish valley is open meadow
-        if (h < 1600) p *= 0.7;
-        const isRock = rnd() < 0.012 && h > 2050;
+        if (h < 1600 + RESORT.terrain.dh) p *= 0.7;
+        const isRock = rnd() < 0.012 && h > T - 50;
         if (!isRock && rnd() > p) continue;
         const slope = hf.slopeDeg(px, pz);
         if (slope > 40) continue;
@@ -187,13 +192,14 @@ export class Forest {
         for (const l of LIFTS) if (segDist(px, pz, l.bottom[0], l.bottom[1], l.top[0], l.top[1]) < 14) bad = true;
         for (const a of avoid) if (Math.hypot(px - a.x, pz - a.z) < a.r) bad = true;
         if (bad) continue;
-        const larch = rnd() < 0.25 + smoothstep(1900, 2100, h) * 0.4;
+        const larch = rnd() < 0.25 + smoothstep(T - 200, T, h) * 0.4;
         const s = isRock ? 0.8 + rnd() * 2.2 : (larch ? 12 : 10) + rnd() * 12;
         const key = `${Math.floor((px - hf.x0) / CH)},${Math.floor((pz - hf.z0) / CH)}`;
         let b = buckets.get(key);
         if (!b) buckets.set(key, (b = []));
         b.push({ x: px, y: h - (isRock ? s * 0.35 : 0.3), z: pz, s, rot: rnd() * Math.PI * 2, larch, rock: isRock });
-        this.hash.add({ x: px, z: pz, r: isRock ? s * 0.8 : 0.55 + s * 0.012, kind: isRock ? 'rock' : 'tree' });
+        // trunk plus the low branches you would actually hit
+        this.hash.add({ x: px, z: pz, r: isRock ? s * 0.75 : 0.45 + s * 0.035, kind: isRock ? 'rock' : 'tree' });
         this.count++;
       }
     }

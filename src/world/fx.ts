@@ -1,7 +1,7 @@
 // Ski tracks, snow spray particles, snowfall, speed streaks, valley fog bank.
 import * as THREE from 'three';
 import type { Heightfield } from './heightfield';
-import { VALLEY_FOG_TOP } from '../data/course';
+import { valleyFogTop } from '../data/course';
 
 // ---------------- ski tracks ----------------
 export class SkiTracks {
@@ -303,7 +303,7 @@ export class FogBank {
       this.mats.push(mat);
       const m = new THREE.Mesh(new THREE.PlaneGeometry(30000, 30000, 1, 1), mat);
       m.rotation.x = -Math.PI / 2;
-      m.position.set(0, VALLEY_FOG_TOP - 110 + i * 32, 3000);
+      m.position.set(0, valleyFogTop() - 110 + i * 32, 3000);
       m.renderOrder = 2;
       this.group.add(m);
     }

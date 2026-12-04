@@ -31,11 +31,26 @@ export interface Pose {
   getUp: number;
   seated: number;
   compress: number;
+  /** trick flip rotation (rad, + = front flip) */
+  flip: number;
+  /** 0..1 grabbing the skis */
+  grab: number;
+  /** wipeout: which way the roll goes (-1 / 1) and how many full rolls */
+  tumbleSide: number;
+  tumbleTurns: number;
 }
+
+export type SkierBuild = 'slim' | 'classic' | 'big';
+/** girth of body and coat per build */
+const BUILD: Record<SkierBuild, { girth: number; coat: number; legs: number }> = {
+  slim: { girth: 0.84, coat: 0.86, legs: 0.82 },
+  classic: { girth: 1.1, coat: 1.14, legs: 1.08 },
+  big: { girth: 1.42, coat: 1.48, legs: 1.3 },
+};
 
 export const DEFAULT_POSE: Pose = {
   crouch: 0.25, lean: 0, edge: 0, plow: 0, hockey: 0, push: 0, pushPhase: 0, air: 0, airPitch: 0,
-  tumble: 0, tumbleT: 0, getUp: 0, seated: 0, compress: 0,
+  tumble: 0, tumbleT: 0, getUp: 0, seated: 0, compress: 0, flip: 0, grab: 0, tumbleSide: 1, tumbleTurns: 0,
 };
 
 // body dimensions (metres) for a ~1.78 m skier
@@ -214,8 +229,11 @@ export class SkierModel {
   private poles: THREE.Group[] = [];
   readonly materials: THREE.MeshStandardMaterial[] = [];
 
-  constructor(colors: SkierColors = PLAYER_COLORS, opts: { ghost?: boolean } = {}) {
+  readonly build: SkierBuild;
+
+  constructor(colors: SkierColors = PLAYER_COLORS, opts: { ghost?: boolean; build?: SkierBuild } = {}) {
     const ghost = !!opts.ghost;
+    this.build = opts.build ?? 'classic';
     const mk = (params: THREE.MeshStandardMaterialParameters) => {
       const m = new THREE.MeshStandardMaterial(params);
       if (ghost) {
@@ -338,7 +356,7 @@ export class SkierModel {
     // ---------------- arms, gloves, poles
     for (const side of [-1, 1]) {
       const ua = new THREE.Group();
-      ua.position.set(side * SHOULDER_W, 0.27, -0.01);
+      ua.position.set(side * SHOULDER_W * BUILD[this.build].coat, 0.27, -0.01);
       mesh(bake([
         paint(limb(0.066, 0.054, UPPER_ARM - 0.02), jacket),
         // contrast cuff band on the upper sleeve
@@ -376,6 +394,25 @@ export class SkierModel {
       this.hands.push(hand);
       this.poles.push(p);
     }
+    this.applyBuild();
+  }
+
+  /** puff the torso, coat and limbs out for the chosen build (bones stay put, meshes scale) */
+  private applyBuild() {
+    const b = BUILD[this.build];
+    const scaleMeshes = (g: THREE.Object3D, sx: number, sz: number) => {
+      for (const c of g.children) if ((c as THREE.Mesh).isMesh) c.scale.set(sx, 1, sz);
+    };
+    scaleMeshes(this.spineLow, b.coat, b.coat * 1.06);
+    scaleMeshes(this.spineUp, b.coat, b.coat);
+    scaleMeshes(this.pelvis, b.girth, b.girth * 1.05);
+    for (const th of this.thighs) scaleMeshes(th, b.legs, b.legs);
+    for (const sh of this.shins) scaleMeshes(sh, Math.sqrt(b.legs), Math.sqrt(b.legs));
+    for (const ua of this.upperArms) scaleMeshes(ua, b.coat, b.coat);
+    for (const fa of this.foreArms) scaleMeshes(fa, Math.sqrt(b.coat), Math.sqrt(b.coat));
+    // hips sit a little wider on a bigger skier
+    this.thighs[0].position.x = -HIP_W * Math.sqrt(b.girth);
+    this.thighs[1].position.x = HIP_W * Math.sqrt(b.girth);
   }
 
   setOpacity(o: number) {
@@ -383,6 +420,16 @@ export class SkierModel {
       m.transparent = o < 1;
       m.opacity = o;
     }
+  }
+
+  private pivotQ = new THREE.Quaternion();
+  private pivotV = new THREE.Vector3();
+  /** rotate the whole body about a point `pivotY` above the feet (so it falls over the knees, flips about the hips) */
+  private rotateBodyAbout(rx: number, ry: number, rz: number, pivotY: number, lift: number) {
+    this.body.rotation.set(rx, ry, rz, 'XYZ');
+    this.pivotQ.setFromEuler(this.body.rotation);
+    this.pivotV.set(0, pivotY, 0).applyQuaternion(this.pivotQ);
+    this.body.position.set(-this.pivotV.x, pivotY - this.pivotV.y + lift, -this.pivotV.z);
   }
 
   /** Place the model: position, ski yaw, ground normal (for slope alignment). */
@@ -398,7 +445,7 @@ export class SkierModel {
   }
 
   pose(p: Pose) {
-    const crouch = Math.min(1, p.crouch + p.compress * 0.6);
+    const crouch = Math.min(1, p.crouch + p.compress * 0.6 + p.grab * 0.5);
     const L = THREE.MathUtils.lerp;
 
     // ---------------- seated on a chair (root sits on the seat)
@@ -433,15 +480,22 @@ export class SkierModel {
     // ---------------- whole-body tumble / get up / lean into the turn
     const tumbling = p.tumble > 0.01;
     if (tumbling) {
+      // smooth wipeout: topple forward over the knees, roll along the spine, settle face-down
       const t = p.tumbleT;
-      this.body.rotation.set(Math.sin(t * 7) * 1.4 * p.tumble + 1.3 * p.tumble, t * 3 * p.tumble, Math.cos(t * 5) * 1.2 * p.tumble);
-      this.body.position.y = 0.3 * p.tumble;
+      const fall = THREE.MathUtils.smoothstep(t, 0, 0.55);
+      const roll = p.tumbleSide * p.tumbleTurns * Math.PI * 2 * THREE.MathUtils.smoothstep(t, 0.15, 1.4);
+      const sway = p.tumbleSide * 0.35 * Math.sin(Math.min(1, t / 1.2) * Math.PI);
+      this.rotateBodyAbout(1.45 * fall, roll, sway, 0.55, 0.2 * Math.sin(Math.min(1, t / 0.6) * Math.PI) - 0.42 * fall);
     } else if (p.getUp > 0.01) {
-      this.body.rotation.set(1.45 * p.getUp, 0, 0.3 * p.getUp);
-      this.body.position.y = 0.15 * p.getUp;
+      // from face-down back onto the skis
+      const g = THREE.MathUtils.smoothstep(p.getUp, 0, 1);
+      this.rotateBodyAbout(1.45 * g, 0, 0, 0.55, -0.42 * g);
+    } else if (Math.abs(p.flip) > 0.001) {
+      // trick flip around the centre of mass
+      this.rotateBodyAbout(p.flip, 0, p.lean * 0.95, 0.95, 0);
     } else {
       this.body.rotation.set(0, 0, p.lean * 0.95);
-      this.body.position.y = 0;
+      this.body.position.set(0, 0, 0);
     }
 
     // ---------------- hips + leg IK (ankle sits in the boot cuff)
@@ -510,9 +564,19 @@ export class SkierModel {
         ux = L(ux, -0.9, p.air * 0.6);
         uz = L(uz, side * 0.75, p.air * 0.7);
       }
+      if (p.grab > 0.01) {
+        // reach down for the skis
+        ux = L(ux, -0.35, p.grab);
+        uz = L(uz, side * 0.2, p.grab);
+        fx = L(fx, -0.25, p.grab);
+      }
       if (tumbling) {
-        ux = Math.sin(p.tumbleT * 9 + i) * 2;
-        uz = side * 1.2;
+        // arms brace out, then relax as the body comes to rest
+        const t = p.tumbleT;
+        const settle = Math.exp(-t * 1.6);
+        ux = -1.3 + 0.5 * Math.sin(t * 4 + i * 1.7) * settle;
+        uz = side * (0.9 + 0.3 * settle);
+        fx = -0.6 - 0.3 * settle;
       }
       this.upperArms[i].rotation.set(ux, 0, uz);
       this.foreArms[i].rotation.set(fx, 0, 0);

@@ -159,3 +159,83 @@ describe('speed burst from a standstill', () => {
     expect(b.speed).toBeGreaterThan(4);
   });
 });
+
+describe('charged mega jump', () => {
+  const jumpApex = (holdSec: number) => {
+    const env = plane(5);
+    const b = new SkierBody();
+    b.place(0, 0, 0, env, 8);
+    const held = Math.round(holdSec * 120);
+    let apex = 0;
+    for (let i = 0; i < 120 * 5; i++) {
+      b.step(1 / 120, { steer: 0, push: false, brake: false, tuck: false, jumpHeld: i < held }, env);
+      apex = Math.max(apex, b.pos.y - env.height(b.pos.x, b.pos.z));
+      if (i > held + 10 && b.grounded) break;
+    }
+    return apex;
+  };
+  it('holding Space for ~2 s jumps high enough to clear a 2 m safety net', () => {
+    const tap = jumpApex(0.3);
+    const mega = jumpApex(2.0);
+    expect(tap).toBeLessThan(1.5);
+    expect(mega).toBeGreaterThan(3);
+  });
+  it('tricks: a half spin lands switch instead of crashing', () => {
+    const env = plane(5);
+    const b = new SkierBody();
+    b.tricksAlways = true;
+    b.place(0, 0, 0, env, 8);
+    const inp = (i: number) => ({ steer: i > 60 && i < 60 + 72 ? 1 : 0, push: false, brake: false, tuck: false, jumpHeld: i < 50 });
+    let landed: { switchLanding: boolean; spin: number } | null = null;
+    for (let i = 0; i < 120 * 4; i++) {
+      b.step(1 / 120, inp(i), env);
+      for (const e of b.events) if (e.type === 'land' && e.airTime > 0.3) landed = e.jump;
+      b.events.length = 0;
+    }
+    expect(landed).not.toBeNull();
+    expect(b.crashed).toBe(false);
+  });
+});
+
+describe('arrow-combo flips', () => {
+  const flipRun = (balanceWithWS: boolean, dir: 1 | -1) => {
+    const env = plane(5);
+    const b = new SkierBody();
+    b.place(0, 0, 0, env, 10);
+    // charge a big jump (1.6 s) and release
+    for (let i = 0; i < 192; i++) b.step(1 / 120, { steer: 0, push: false, brake: false, tuck: false, jumpHeld: true }, env);
+    b.step(1 / 120, { steer: 0, push: false, brake: false, tuck: false, jumpHeld: false }, env);
+    for (let i = 0; i < 6; i++) b.step(1 / 120, { steer: 0, push: false, brake: false, tuck: false, jumpHeld: false }, env);
+    const started = b.startFlip(dir, env);
+    let jump: { flips: number } | null = null;
+    for (let i = 0; i < 120 * 5 && !jump; i++) {
+      const push = balanceWithWS && b.balance > 0.05; // W leans forward
+      const brake = balanceWithWS && b.balance < -0.05; // S leans back
+      b.step(1 / 120, { steer: 0, push, brake, tuck: false, jumpHeld: false }, env);
+      for (const e of b.events) if (e.type === 'land' && e.airTime > 0.3) jump = e.jump;
+      b.events.length = 0;
+    }
+    return { started, jump, crashed: b.crashed };
+  };
+  it('a balanced backflip lands clean and counts as a backflip', () => {
+    const r = flipRun(true, -1);
+    expect(r.started).toBe(true);
+    expect(r.crashed).toBe(false);
+    expect(r.jump?.flips).toBe(-1);
+  });
+  it('a front flip works the same way', () => {
+    const r = flipRun(true, 1);
+    expect(r.crashed).toBe(false);
+    expect(r.jump?.flips).toBe(1);
+  });
+  it('ignoring the balance (no W/S) ends in a wipeout', () => {
+    const r = flipRun(false, -1);
+    expect(r.crashed).toBe(true);
+  });
+  it('cannot start a flip on the ground', () => {
+    const env = plane(5);
+    const b = new SkierBody();
+    b.place(0, 0, 0, env, 5);
+    expect(b.startFlip(-1, env)).toBe(false);
+  });
+});

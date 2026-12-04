@@ -2,7 +2,8 @@
 import * as THREE from 'three';
 import type { WorldData } from './terrainGen';
 import type { Route } from './routes';
-import { LANDMARKS } from '../data/course';
+import type { Obstacle } from './trees';
+import { LANDMARKS, RESORT } from '../data/course';
 
 function canvasTex(w: number, h: number, draw: (c: CanvasRenderingContext2D) => void) {
   const cv = document.createElement('canvas');
@@ -27,6 +28,8 @@ export class Props {
   private lastClock = '';
   readonly windowMats: THREE.MeshStandardMaterial[] = [];
   finishPos = new THREE.Vector3();
+  /** solid things on the course (gates are soft) */
+  readonly obstacles: Obstacle[] = [];
   startPos = new THREE.Vector3();
 
   constructor(world: WorldData) {
@@ -42,6 +45,17 @@ export class Props {
       const b = this.chalet(big ? 22 : 14, big ? 14 : 10, big ? 2 : 1);
       b.position.set(lm.pos[0], hf.height(lm.pos[0], lm.pos[1]) - 0.5, lm.pos[1]);
       b.rotation.y = lm.rotation;
+      const w = big ? 22 : 14;
+      const d = big ? 14 : 10;
+      for (let k = -1; k <= 1; k++) {
+        const lx = (k * w) / 3;
+        this.obstacles.push({
+          x: lm.pos[0] + Math.cos(lm.rotation) * lx,
+          z: lm.pos[1] - Math.sin(lm.rotation) * lx,
+          r: d / 2 + 0.6,
+          kind: 'building',
+        });
+      }
       this.group.add(b);
     }
   }
@@ -141,6 +155,7 @@ export class Props {
         panels.push(new THREE.Matrix4().compose(new THREE.Vector3(midx, y + 1.2, midz), q, s1));
         poles.push(new THREE.Matrix4().makeTranslation(cxIn, hf.height(cxIn, czIn) + 0.95, czIn));
         poles.push(new THREE.Matrix4().makeTranslation(cxOut, hf.height(cxOut, czOut) + 0.95, czOut));
+        this.obstacles.push({ x: midx, z: midz, r: 0.75, kind: 'gate' });
       }
     }
     const pi = new THREE.InstancedMesh(panelGeo, panelMat, panels.length);
@@ -191,6 +206,8 @@ export class Props {
     g.position.set(p.x, hf.height(p.x, p.z), p.z);
     g.rotation.y = yaw;
     this.startPos.copy(g.position);
+    // start hut sits behind the gate
+    this.obstacles.push({ x: p.x - Math.sin(yaw) * 5.5, z: p.z - Math.cos(yaw) * 5.5, r: 3.6, kind: 'building' });
     this.group.add(g);
   }
 
@@ -227,7 +244,7 @@ export class Props {
     face.position.set(0, 8.6, -0.62);
     face.rotation.y = Math.PI;
     g.add(face);
-    const sideL = new THREE.Mesh(new THREE.PlaneGeometry(span * 0.42, 1.6), this.banner('OLIMPIA DELLE TOFANE', 12, 1.6, '#15191b'));
+    const sideL = new THREE.Mesh(new THREE.PlaneGeometry(span * 0.42, 1.6), this.banner(RESORT.finishBanner, 12, 1.6, '#15191b'));
     sideL.position.set(0, 6.4, -0.62);
     sideL.rotation.y = Math.PI;
     g.add(sideL);
@@ -250,6 +267,17 @@ export class Props {
     g.position.set(p.x, hf.height(p.x, p.z), p.z);
     g.rotation.y = yaw;
     this.finishPos.copy(g.position);
+    // arch pillars + grandstands (local x across the course, local z downhill)
+    const toWorld = (lx: number, lz: number) => ({
+      x: p.x + Math.cos(yaw) * lx + Math.sin(yaw) * lz,
+      z: p.z - Math.sin(yaw) * lx + Math.cos(yaw) * lz,
+    });
+    for (const side of [-1, 1]) {
+      this.obstacles.push({ ...toWorld((side * span) / 2, 0), r: 1.1, kind: 'post' });
+      for (let k = 0; k < 4; k++) {
+        for (const lz of [14, 22, 30]) this.obstacles.push({ ...toWorld(side * (span / 2 + 6 + k * 2.6), lz), r: 2.2, kind: 'building' });
+      }
+    }
     this.group.add(g);
     // the arch base sits on a slope: drop the paint to the ground
     line.position.y = 0.05;
@@ -271,7 +299,7 @@ export class Props {
 
   private buildBanners(world: WorldData, r: Route) {
     const hf = world.hf;
-    const texts = ['OLIMPIA', 'CORTINA', 'TOFANE', '1956', 'DOLOMITI', 'SCHUSS'];
+    const texts = RESORT.banners;
     const mats = texts.map((t, i) => this.banner(t, 6, 1.1, i % 2 ? '#15191b' : '#E63B2E'));
     const geo = new THREE.PlaneGeometry(6, 1.1);
     let n = 0;

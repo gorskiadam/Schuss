@@ -8,7 +8,7 @@ import { generateWorld } from './world/terrainGen';
 import { Game } from './core/game';
 import { loadSettings, browserLang, saveSettings } from './core/settings';
 import { t, setLang } from './ui/i18n';
-import { FACT_KEYS } from './data/course';
+import { FACT_KEYS, selectResort } from './data/course';
 import { load } from './core/save';
 
 async function boot() {
@@ -24,6 +24,10 @@ async function boot() {
     }
   }
   setLang(settings.lang);
+  const resort = selectResort(settings.resort);
+  document.title = `SCHUSS: ${resort.name}`;
+  const sub = document.querySelector('#loading .logo .small');
+  if (sub) sub.textContent = resort.name;
   const bar = document.getElementById('loadBar')!;
   const label = document.getElementById('loadLabel')!;
   const factText = document.getElementById('factText')!;

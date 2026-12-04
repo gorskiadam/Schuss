@@ -9,7 +9,7 @@ import type { Settings, Quality, Lang } from '../core/settings';
 import { store, type LifetimeStats, type BestRecord, type ProfileSample, type DailyEntry } from '../core/save';
 import type { WorldData } from '../world/terrainGen';
 import type { Lift } from '../lifts/lift';
-import { ROUTES, WEATHER } from '../data/course';
+import { ROUTES, WEATHER, RESORT, RESORTS, resortKey } from '../data/course';
 import type { DailySpec } from '../modes/daily';
 
 export interface MenuApi {
@@ -22,6 +22,10 @@ export interface MenuApi {
   startSchool: () => void;
   startTimeTrial: (route: string) => void;
   startDaily: () => void;
+  startPark: () => void;
+  /** switch resort (rebuilds the mountain) */
+  setResort: (id: string) => void;
+  setBuild: (b: 'slim' | 'classic' | 'big') => void;
   dailySpec: () => DailySpec;
   click: () => void;
 }
@@ -131,15 +135,28 @@ export class Menus {
       h(
         'div',
         { class: 'hero' },
-        h('div', { class: 'logo' }, h('span', { class: 'big' }, 'SCH', h('span', null, 'U'), 'SS'), h('span', { class: 'small' }, 'Cortina')),
-        h('div', { class: 'tag' }, t('app.tagline')),
+        h('div', { class: 'logo' }, h('span', { class: 'big' }, 'SCH', h('span', null, 'U'), 'SS'), h('span', { class: 'small' }, RESORT.name.replace('Madonna di ', ''))),
+        h('div', { class: 'tag' }, `${RESORT.flag} ${RESORT.region}`),
         h(
           'div',
           { class: 'modes' },
           mode('menu.freeride', 'menu.freeride.desc', a.startFreeRide),
           mode('menu.timetrial', 'menu.timetrial.desc', () => this.runSelect(() => this.title(onSettings, onStats))),
           mode('menu.daily', 'menu.daily.desc', () => this.daily(() => this.title(onSettings, onStats))),
+          mode('menu.park', 'menu.park.desc', a.startPark),
         ),
+        h('div', { class: 'pickers' },
+          h('div', { class: 'picker' }, h('span', { class: 'pk' }, t('menu.resort')),
+            RESORTS.map((r) => h('button', {
+              class: `chip ${r.id === RESORT.id ? 'on' : ''}`,
+              title: `${r.name}, ${r.country}`,
+              onclick: () => { a.click(); if (r.id !== RESORT.id) a.setResort(r.id); },
+            }, `${r.flag} ${r.name}`))),
+          h('div', { class: 'picker' }, h('span', { class: 'pk' }, t('menu.skier')),
+            (['slim', 'classic', 'big'] as const).map((b) => h('button', {
+              class: `chip ${a.settings.build === b ? 'on' : ''}`,
+              onclick: () => { a.click(); a.setBuild(b); this.title(onSettings, onStats); },
+            }, t('build.' + b))))),
         h('div', null, h('button', { class: 'btn ghost', style: { fontSize: '13px' }, onclick: () => { a.click(); a.startSchool(); } }, '⛷ ' + t('menu.school'))),
       ),
       h(
@@ -164,7 +181,7 @@ export class Menus {
     const fill = (id: string | null) => {
       const r = ROUTES.find((x) => x.id === (id ?? 'olimpia'))!;
       const st = this.routeLengths[r.id];
-      const best = bests[r.id];
+      const best = bests[resortKey(r.id)];
       const imp = a.settings.units === 'imperial';
       card.replaceChildren(
         h('div', { class: 'diff' }, h('span', { class: `diff-dot ${r.difficulty}` }), t('diff.' + r.difficulty)),
@@ -186,14 +203,14 @@ export class Menus {
     const list = h(
       'div',
       { class: 'run-list' },
-      ROUTES.filter((r) => r.showOnMap).map((r) =>
+      ROUTES.filter((r) => r.showOnMap && r.timing).map((r) =>
         h('button', {
           class: 'run-item',
           onmouseenter: () => fill(r.id),
           onclick: () => { a.click(); a.startTimeTrial(r.id); },
         },
         h('span', null, h('span', { class: `diff-dot ${r.difficulty}` }), t(r.nameKey)),
-        h('small', null, bests[r.id] ? formatTime(bests[r.id].time) : t('run.none'))),
+        h('small', null, bests[resortKey(r.id)] ? formatTime(bests[resortKey(r.id)].time) : t('run.none'))),
       ),
     );
     map.onHover = (id) => id && fill(id);
@@ -245,7 +262,7 @@ export class Menus {
   daily(back: () => void) {
     const a = this.api;
     const spec = a.dailySpec();
-    const board = store.daily(spec.date);
+    const board = store.daily(resortKey(spec.date));
     const hh = Math.floor(spec.minutes / 60);
     const mm = String(spec.minutes % 60).padStart(2, '0');
     const r = ROUTES.find((x) => x.id === spec.route)!;
@@ -401,11 +418,12 @@ export class Menus {
           stat(t('summary.crashes'), String(st.crashes)),
           stat(t('summary.skitime'), hm(st.skiTime)),
           stat(t('summary.lifttime'), hm(st.liftTime)),
-          stat(t('summary.air'), `${st.airTime.toFixed(1)} s`)),
+          stat(t('summary.air'), `${st.airTime.toFixed(1)} s`),
+          stat(`${t('menu.park')} · ${t('park.best')}`, (bests[resortKey('park.score')]?.time ?? 0).toLocaleString('en-US'))),
         h('h3', { style: { fontSize: '14px', color: 'var(--muted)', margin: '0 0 8px' } }, t('stats.besttimes')),
         h('table', { class: 'table' },
-          ROUTES.filter((r) => r.showOnMap).map((r) => {
-            const b = bests[r.id];
+          ROUTES.filter((r) => r.showOnMap && r.timing).map((r) => {
+            const b = bests[resortKey(r.id)];
             const m = b && r.timing ? medalFor(b.time, r.timing.medals) : null;
             return h('tr', null,
               h('td', null, h('span', { class: `diff-dot ${r.difficulty}` }), t(r.nameKey)),

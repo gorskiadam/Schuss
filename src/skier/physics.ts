@@ -29,7 +29,7 @@ export interface SurfaceProps {
 }
 
 export const SURFACE_PROPS: Record<number, SurfaceProps> = {
-  [SURF_POWDER]: { friction: 0.11, grip: 0.72, sink: 0.22, hardness: 0.1 },
+  [SURF_POWDER]: { friction: 0.09, grip: 0.75, sink: 0.1, hardness: 0.1 },
   [SURF_GROOMED]: { friction: 0.055, grip: 1.0, sink: 0, hardness: 0.55 },
   [SURF_ICE]: { friction: 0.046, grip: 0.62, sink: 0, hardness: 1 },
   [SURF_ROCK]: { friction: 0.3, grip: 0.45, sink: 0, hardness: 1 },
@@ -84,6 +84,8 @@ export interface CollisionResult {
   depth: number;
   /** true for trees / rocks (crash at speed), false for nets (soft bounce) */
   hard: boolean;
+  /** what was hit (for the crash reason and sounds); 'gate' = soft slap through a gate panel */
+  kind?: 'tree' | 'rock' | 'post' | 'building' | 'gate' | 'net' | 'bounds';
 }
 
 export interface PhysicsEnv {
@@ -94,11 +96,35 @@ export interface PhysicsEnv {
   collide?(x: number, z: number, px: number, pz: number): CollisionResult | null;
 }
 
+export type CrashReason = 'landing' | 'tree' | 'rock' | 'wall' | 'wolf';
+
+/** what happened in the air, for the jump judge and trick scoring */
+export interface JumpStats {
+  airTime: number;
+  /** peak height above the ground (m) */
+  height: number;
+  /** horizontal distance from take-off (m) */
+  distance: number;
+  /** total yaw turned in the air (rad, signed) */
+  spin: number;
+  /** full flips (signed: + = front flip) */
+  flips: number;
+  /** seconds spent grabbing */
+  grab: number;
+  /** charged (hold-Space) jump */
+  charged: boolean;
+  /** landing quality */
+  impact: number;
+  misalign: number;
+  pitchError: number;
+  switchLanding: boolean;
+}
+
 export type SkierEvent =
-  | { type: 'land'; impact: number; airTime: number; hard: boolean }
+  | { type: 'land'; impact: number; airTime: number; hard: boolean; jump: JumpStats; wipeout?: boolean }
   | { type: 'takeoff' }
-  | { type: 'crash'; reason: 'landing' | 'tree' | 'rock' | 'wall' }
-  | { type: 'bounce'; strength: number }
+  | { type: 'crash'; reason: CrashReason; jump?: JumpStats }
+  | { type: 'bounce'; strength: number; kind?: string }
   | { type: 'getup' };
 
 export class SkierBody {
@@ -138,6 +164,30 @@ export class SkierBody {
   boosting = false;
   /** seconds of burst left (taps add to it) */
   boostTime = 0;
+  /** seconds Space has been held on the ground: a long hold charges a huge jump */
+  jumpHold = 0;
+  /** 0..1 how charged the jump is (for the HUD) */
+  jumpCharge = 0;
+  /** trick controls in the air (Snow Park, or any charged jump) */
+  tricksAlways = false;
+  private trickJump = false;
+  /** current flip rotation in the air (rad, + = forward) */
+  flipAngle = 0;
+  grabbing = 0;
+  /** arrow-combo flip in progress: auto-rotation (rad/s) toward flipTarget */
+  flipActive = false;
+  private flipAuto = 0;
+  private flipTarget = 0;
+  /** balance while flipping: keep it near 0 with W (forward) / S (back); too far at landing = wipeout */
+  balance = 0;
+  private balanceVel = 0;
+  private balanceDrift = 0;
+  private air = { spin: 0, grab: 0, height: 0, x0: 0, z0: 0, charged: false };
+  /** extra drag above this speed (park speed check); 0 = off */
+  softCap = 0;
+  /** a lone burst of speed when crashing so the tumble direction can be animated */
+  crashSpeed = 0;
+  crashYaw = 0;
   events: SkierEvent[] = [];
   private n: V3 = { x: 0, y: 1, z: 0 };
 
@@ -175,6 +225,38 @@ export class SkierBody {
     return { x: fx, y: fy, z: fz };
   }
 
+  /** landing assist: turn the skis toward the direction of travel (or switch, in trick mode) */
+  private alignToTravel(dt: number, rate: number, allowSwitch: boolean) {
+    const sp = Math.hypot(this.vel.x, this.vel.z);
+    if (sp < 2) return;
+    const travel = Math.atan2(this.vel.x, this.vel.z);
+    let d = travel - this.yaw;
+    d = Math.atan2(Math.sin(d), Math.cos(d));
+    if (allowSwitch && Math.abs(d) > Math.PI / 2) d = Math.atan2(Math.sin(d + Math.PI), Math.cos(d + Math.PI));
+    this.yaw += Math.sign(d) * Math.min(Math.abs(d), rate * dt);
+  }
+
+  /**
+   * Arrow-combo flip (↓↑ = backflip, ↑↓ = front flip). Works on any jump once airborne.
+   * The rotation is paced to finish before the predicted landing; the rider balances it with W / S.
+   */
+  startFlip(dir: 1 | -1, env: PhysicsEnv): boolean {
+    if (this.grounded || this.crashed || this.flipActive) return false;
+    const h = Math.max(0, this.pos.y - env.height(this.pos.x, this.pos.z));
+    const vy = this.vel.y;
+    // time until the snow (flat-ground estimate), a little early so the skis come round in time
+    const tLeft = (vy + Math.sqrt(vy * vy + 2 * G * h)) / G;
+    const rate = Math.max(4.2, Math.min(9.5, (Math.PI * 2) / Math.max(0.2, tLeft * 0.8)));
+    this.flipActive = true;
+    this.flipAuto = dir * rate;
+    this.flipTarget = Math.round(this.flipAngle / (Math.PI * 2)) * Math.PI * 2 + dir * Math.PI * 2;
+    this.balance = 0;
+    this.balanceVel = 0;
+    this.balanceDrift = (Math.random() < 0.5 ? -1 : 1) * (0.6 + Math.random() * 0.6);
+    this.airPitch = 0;
+    return true;
+  }
+
   /** tap of the boost key: add a short, strong push (stacks up to BOOST_STACK_MAX seconds) */
   burst() {
     if (this.crashed || this.gettingUp > 0) return false;
@@ -195,7 +277,11 @@ export class SkierBody {
     // smoothed tuck / compress
     const wantTuck = input.tuck && !this.crashed && this.gettingUp <= 0;
     this.tuckAmt += ((wantTuck ? 1 : 0) - this.tuckAmt) * Math.min(1, dt * 6);
-    if (input.jumpHeld && this.grounded && !this.crashed) this.compress = Math.min(1, this.compress + dt * 2.2);
+    if (input.jumpHeld && this.grounded && !this.crashed) {
+      this.compress = Math.min(1, this.compress + dt * 2.2);
+      this.jumpHold += dt;
+    }
+    this.jumpCharge = Math.min(1, this.jumpHold / 2.0);
 
     if (this.crashed) {
       this.stepCrashed(dt, env, n);
@@ -317,7 +403,8 @@ export class SkierBody {
         dragDecel(ps, cda) +
         sp.sink * ps +
         this.skid * 1.4 * sp.hardness +
-        brakeDec;
+        brakeDec +
+        (this.softCap > 0 && ps > this.softCap ? (ps - this.softCap) * 1.6 : 0);
       const k = Math.max(0, ps - dec * dt) / ps;
       // scale only in-plane part
       const ivx = this.vel.x - n.x * vn;
@@ -336,7 +423,12 @@ export class SkierBody {
 
     // jump pop on release
     if (!input.jumpHeld && this.compress > 0.08) {
-      const pop = 2.0 + 2.6 * this.compress;
+      // tap = hop; hold for a couple of seconds = a huge jump that clears the safety nets
+      const charge = Math.max(0, Math.min(1, (this.jumpHold - 0.5) / 1.5));
+      const pop = 2.0 + 2.6 * this.compress + 8.5 * charge;
+      this.trickJump = charge > 0.25;
+      this.air.charged = charge > 0.25;
+      this.jumpHold = 0;
       this.vel.x += n.x * pop;
       this.vel.y += n.y * pop;
       this.vel.z += n.z * pop;
@@ -345,7 +437,10 @@ export class SkierBody {
       this.takeoff();
       return;
     }
-    if (!input.jumpHeld) this.compress = Math.max(0, this.compress - dt * 4);
+    if (!input.jumpHeld) {
+      this.compress = Math.max(0, this.compress - dt * 4);
+      this.jumpHold = 0;
+    }
 
     this.integrate(dt);
     const gh = env.height(this.pos.x, this.pos.z);
@@ -369,6 +464,19 @@ export class SkierBody {
     this.grounded = false;
     this.airTime = 0;
     this.airPitch = 0;
+    this.flipAngle = 0;
+    this.flipActive = false;
+    this.flipAuto = 0;
+    this.balance = 0;
+    this.balanceVel = 0;
+    this.grabbing = 0;
+    this.air.spin = 0;
+    this.air.grab = 0;
+    this.air.height = 0;
+    this.air.x0 = this.pos.x;
+    this.air.z0 = this.pos.z;
+    if (!this.air.charged) this.trickJump = false;
+    this.air.charged = this.trickJump;
     this.events.push({ type: 'takeoff' });
   }
 
@@ -391,18 +499,65 @@ export class SkierBody {
     this.vel.x *= k;
     this.vel.y *= k;
     this.vel.z *= k;
-    // spin a little in the air
-    this.yaw -= this.steerShaped * 0.55 * dt;
-    // body pitch: drifts back, W leans forward, S leans back
-    let rate = 0.24;
-    if (input.push) rate -= 1.6;
-    if (input.brake) rate += 1.1;
-    this.airPitch = Math.max(-1.2, Math.min(1.4, this.airPitch + rate * dt));
+    const tricks = this.tricksAlways || this.trickJump;
+    // close to the snow and coming down: the landing assist kicks in
+    const gNow = env.height(this.pos.x, this.pos.z);
+    const nearSnow = this.vel.y < 0 && this.pos.y - gNow < 1.6 + Math.max(0, -this.vel.y) * 0.25;
+    if (this.flipActive) {
+      // arrow-combo flip: auto rotation, W / S keep the balance
+      const left = this.flipTarget - this.flipAngle;
+      const stepA = this.flipAuto * dt;
+      if (Math.abs(stepA) >= Math.abs(left)) {
+        this.flipAngle = this.flipTarget;
+        this.flipAuto = 0;
+      } else this.flipAngle += stepA;
+      let ctrl = 0;
+      if (input.push) ctrl -= 3.4; // W: lean forward
+      if (input.brake) ctrl += 3.4; // S: lean back
+      this.balanceVel += (this.balance * 2.4 + this.balanceDrift + ctrl - this.balanceVel * 0.6) * dt;
+      this.balance = Math.max(-1.5, Math.min(1.5, this.balance + this.balanceVel * dt));
+      // A/D still steer a little; the skis come round for the landing
+      this.yaw -= this.steerShaped * 0.55 * dt;
+      if (nearSnow && this.flipAuto === 0) this.alignToTravel(dt, 3.5, false);
+    } else if (tricks) {
+      // trick mode: A/D spin, W/S flip, Shift grab (big spins in the park, gentler on mega jumps elsewhere)
+      const spinRate = input.steer * (this.tricksAlways ? 5.2 : 2.6);
+      this.yaw -= spinRate * dt;
+      this.air.spin += spinRate * dt;
+      let flipRate = 0;
+      if (input.push) flipRate += 4.6;
+      if (input.brake) flipRate -= 4.6;
+      this.flipAngle += flipRate * dt;
+      this.grabbing += ((input.tuck ? 1 : 0) - this.grabbing) * Math.min(1, dt * 10);
+      if (input.tuck) this.air.grab += dt;
+      this.airPitch *= 0.9;
+      if (nearSnow) {
+        // finish a nearly-complete flip
+        if (flipRate === 0) {
+          const target = Math.round(this.flipAngle / (Math.PI * 2)) * Math.PI * 2;
+          const d = target - this.flipAngle;
+          this.flipAngle += Math.sign(d) * Math.min(Math.abs(d), 3.5 * dt);
+        }
+        // swing the skis to the nearest clean landing (forward or switch) unless still spinning hard
+        if (Math.abs(input.steer) < 0.5 || !this.tricksAlways) this.alignToTravel(dt, 4.5, true);
+      }
+    } else {
+      // spin a little in the air
+      this.yaw -= this.steerShaped * 0.55 * dt;
+      // body pitch: drifts back a little, W leans forward, S leans back; recentres on its own otherwise
+      let rate = 0.12;
+      if (input.push) rate -= 1.6;
+      if (input.brake) rate += 0.8;
+      if (!input.push && !input.brake) rate -= this.airPitch * 0.9;
+      this.airPitch = Math.max(-1.2, Math.min(1.4, this.airPitch + rate * dt));
+      if (nearSnow) this.alignToTravel(dt, 3, false);
+    }
     this.compress = Math.max(0, this.compress - dt * 3);
     this.edgeDeg *= 0.95;
     this.skid = 0;
     this.integrate(dt);
     const gh = env.height(this.pos.x, this.pos.z);
+    this.air.height = Math.max(this.air.height, this.pos.y - gh);
     if (this.pos.y <= gh) {
       this.pos.y = gh;
       this.land(env);
@@ -418,19 +573,62 @@ export class SkierBody {
     const f = this.skiDir(n);
     const sp = Math.hypot(this.vel.x, this.vel.y, this.vel.z);
     const along = sp > 0.1 ? (this.vel.x * f.x + this.vel.y * f.y + this.vel.z * f.z) / sp : 1;
-    const misalign = Math.acos(Math.max(-1, Math.min(1, along)));
+    let misalign = Math.acos(Math.max(-1, Math.min(1, along)));
     const meaningful = air > 0.3;
+    const tricks = this.tricksAlways || this.trickJump;
+    // a 180 lands switch: allowed in trick mode, the skis swap ends
+    let switchLanding = false;
+    if (tricks && misalign > Math.PI - 1.1) {
+      switchLanding = true;
+      this.yaw += Math.PI;
+      misalign = Math.PI - misalign;
+    }
+    // unfinished flip?
+    let flipRes = this.flipAngle % (Math.PI * 2);
+    if (flipRes > Math.PI) flipRes -= Math.PI * 2;
+    if (flipRes < -Math.PI) flipRes += Math.PI * 2;
+    const pitchError = Math.abs(flipRes) + Math.max(0, Math.abs(this.airPitch) - 0.3) + (this.flipActive ? Math.max(0, Math.abs(this.balance) - 0.3) : 0);
     const backSeat = this.airPitch;
+    const jump: JumpStats = {
+      airTime: air,
+      height: this.air.height,
+      distance: Math.hypot(this.pos.x - this.air.x0, this.pos.z - this.air.z0),
+      spin: this.air.spin,
+      flips: Math.round(this.flipAngle / (Math.PI * 2)),
+      grab: this.air.grab,
+      charged: this.air.charged,
+      impact: vn,
+      misalign,
+      pitchError,
+      switchLanding,
+    };
     let crash = false;
     if (meaningful) {
-      if (vn > 12) crash = true;
-      if (backSeat > 0.62 || backSeat < -0.8) crash = true;
-      if (misalign > 1.1 && sp > 9) crash = true;
+      if (vn > (this.air.charged || tricks ? 21 : 17)) crash = true;
+      if (backSeat > 0.95 || backSeat < -1.0) crash = true;
+      if (Math.abs(flipRes) > 1.1) crash = true;
+      if (this.flipActive && Math.abs(this.balance) > 0.65) crash = true;
+      if (misalign > 1.35 && sp > 12) crash = true;
     }
+    this.trickJump = false;
+    this.air.charged = false;
+    this.flipAngle = 0;
+    this.flipActive = false;
+    this.flipAuto = 0;
+    this.balance = 0;
+    this.balanceVel = 0;
+    this.grabbing = 0;
     if (crash) {
-      this.events.push({ type: 'land', impact: vn, airTime: air, hard: true });
-      this.crash('landing');
+      this.events.push({ type: 'land', impact: vn, airTime: air, hard: true, jump, wipeout: true });
+      this.crash('landing', jump);
       return;
+    }
+    // sketchy but saved: a sideways landing scrubs speed and the skis snap round
+    if (misalign > 0.6) {
+      const k = 1 - Math.min(0.45, (misalign - 0.6) * 0.5);
+      this.vel.x *= k;
+      this.vel.z *= k;
+      this.yaw = Math.atan2(this.vel.x, this.vel.z);
     }
     // absorb: hard landings cost speed
     if (vn > 6) {
@@ -439,19 +637,28 @@ export class SkierBody {
       this.vel.y *= k;
       this.vel.z *= k;
     }
-    this.events.push({ type: 'land', impact: vn, airTime: air, hard: vn > 6 });
+    this.events.push({ type: 'land', impact: vn, airTime: air, hard: vn > 6, jump });
     this.airTime = 0;
     this.airPitch = 0;
   }
 
-  crash(reason: 'landing' | 'tree' | 'rock' | 'wall') {
+  crash(reason: CrashReason, jump?: JumpStats) {
     if (this.crashed) return;
+    this.crashSpeed = Math.hypot(this.vel.x, this.vel.z);
+    this.crashYaw = this.crashSpeed > 1 ? Math.atan2(this.vel.x, this.vel.z) : this.yaw;
+    this.flipAngle = 0;
+    this.flipActive = false;
+    this.flipAuto = 0;
+    this.balance = 0;
+    this.balanceVel = 0;
+    this.grabbing = 0;
+    this.jumpHold = 0;
     this.crashed = true;
     this.crashTime = 0;
     this.grounded = true;
     this.tuckAmt = 0;
     this.compress = 0;
-    this.events.push({ type: 'crash', reason });
+    this.events.push({ type: 'crash', reason, jump });
   }
 
   private stepCrashed(dt: number, env: PhysicsEnv, n: V3) {
@@ -497,14 +704,25 @@ export class SkierBody {
 
   private resolveHit(hit: CollisionResult, env: PhysicsEnv) {
     const vIn = -(this.vel.x * hit.nx + this.vel.z * hit.nz);
+    if (hit.kind === 'gate') hit.depth = 0;
     this.pos.x += hit.nx * hit.depth;
     this.pos.z += hit.nz * hit.depth;
     if (this.grounded) this.pos.y = env.height(this.pos.x, this.pos.z);
+    if (hit.kind === 'gate') {
+      // slapping a gate panel: it costs a little speed, you go through
+      if (vIn > 0.5) {
+        this.vel.x *= 0.9;
+        this.vel.z *= 0.9;
+        this.events.push({ type: 'bounce', strength: 0.5, kind: 'gate' });
+      }
+      return;
+    }
     if (vIn <= 0) return;
-    if (hit.hard && vIn > 7) {
+    const sp = Math.hypot(this.vel.x, this.vel.z) || 1;
+    if (hit.hard && vIn > 10 && vIn / sp > 0.55) {
       this.vel.x *= 0.25;
       this.vel.z *= 0.25;
-      this.crash('tree');
+      this.crash(hit.kind === 'tree' ? 'tree' : hit.kind === 'rock' ? 'rock' : 'wall');
       return;
     }
     // soft bounce (nets, slow tree touch)
@@ -515,7 +733,7 @@ export class SkierBody {
     this.vel.x *= damp;
     this.vel.z *= damp;
     this.vel.y *= damp;
-    this.events.push({ type: 'bounce', strength: vIn });
+    this.events.push({ type: 'bounce', strength: vIn, kind: hit.kind });
   }
 
   private integrate(dt: number) {

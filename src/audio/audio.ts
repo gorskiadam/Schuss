@@ -337,6 +337,48 @@ export class AudioEngine {
   bump() {
     this.burst(400, 1, 'lowpass', 0.3, 0.003, 0.12);
   }
+  /** white wolf howl: rising, wavering, falling */
+  howl() {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const t = ctx.currentTime;
+    const o = ctx.createOscillator();
+    o.type = 'triangle';
+    o.frequency.setValueAtTime(330, t);
+    o.frequency.exponentialRampToValueAtTime(560, t + 0.6);
+    o.frequency.setValueAtTime(560, t + 1.3);
+    o.frequency.exponentialRampToValueAtTime(380, t + 2.2);
+    const vib = ctx.createOscillator();
+    vib.frequency.value = 5.5;
+    const vg = ctx.createGain();
+    vg.gain.value = 9;
+    vib.connect(vg).connect(o.frequency);
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = 1400;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.16, t + 0.4);
+    g.gain.setValueAtTime(0.16, t + 1.5);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 2.4);
+    o.connect(lp).connect(g).connect(this.amb);
+    o.start(t);
+    vib.start(t);
+    o.stop(t + 2.5);
+    vib.stop(t + 2.5);
+  }
+
+  /** low growl */
+  growl() {
+    this.burst(150, 3, 'bandpass', 0.45, 0.06, 0.7, this.amb);
+    this.tone(70, 'sawtooth', 0.08, 0.05, 0.6, this.amb, 0, 55);
+  }
+
+  /** arctic fox yips */
+  yip() {
+    for (let i = 0; i < 3; i++) this.tone(1300 + i * 120, 'triangle', 0.08, 0.005, 0.09, this.amb, i * 0.16, 900);
+  }
+
   click() {
     this.tone(1200, 'sine', 0.06, 0.002, 0.04);
   }

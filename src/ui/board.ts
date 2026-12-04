@@ -9,7 +9,7 @@ interface Item {
   actions: Action[];
   label: string;
   /** special non-key input */
-  special?: 'drag' | 'stick' | 'photoMove';
+  special?: 'drag' | 'stick' | 'photoMove' | 'tricks' | 'flips';
   dim?: () => boolean;
 }
 
@@ -36,6 +36,8 @@ export class ShortcutBoard {
         { actions: ['tuck'], label: 'key.tuck' },
         { actions: ['jump'], label: 'key.jump' },
         { actions: ['boost'], label: 'key.boost' },
+        { actions: [], label: 'key.flips', special: 'flips' },
+        { actions: [], label: 'key.tricks', special: 'tricks' },
         { actions: ['respawn'], label: 'key.respawn' },
         { actions: ['restart'], label: 'key.restart' },
         { actions: ['camera'], label: 'key.camera' },
@@ -103,6 +105,15 @@ export class ShortcutBoard {
   private caps(item: Item): HTMLElement[] {
     const pad = this.input.lastDevice === 'pad';
     if (item.special === 'drag') return [h('span', { class: 'kc' }, pad ? 'RS' : '🖱 drag')];
+    if (item.special === 'flips') {
+      if (pad) return [h('span', { class: 'kc pad' }, 'RS ↓↑'), h('span', { class: 'kc pad' }, 'RS ↑↓')];
+      return [h('span', { class: 'kc' }, '↓ ↑'), h('span', { class: 'kc' }, '↑ ↓')];
+    }
+    if (item.special === 'tricks') {
+      if (pad) return [h('span', { class: 'kc pad' }, 'LS'), h('span', { class: 'kc pad X' }, 'X'), h('span', { class: 'kc pad B' }, 'B'), h('span', { class: 'kc pad' }, 'RT')];
+      const b = this.input.bindings;
+      return [b.left[0], b.right[0], b.push[0], b.brake[0], b.tuck[0]].map((c) => h('span', { class: 'kc' }, keyLabel(c)));
+    }
     if (item.special === 'photoMove') {
       if (pad) return [h('span', { class: 'kc pad' }, 'LS')];
       return ['push', 'left', 'brake', 'right'].map((a) =>

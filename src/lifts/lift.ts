@@ -4,6 +4,7 @@ import type { LiftDef } from '../data/course';
 import type { Heightfield } from '../world/heightfield';
 import { speedAt, type SpeedProfile } from './liftMath';
 import { mulberry32 } from '../core/noise';
+import type { Obstacle } from '../world/trees';
 
 const HANGER = 2.45; // grip -> seat
 const STATION_CABLE = 0.5 + HANGER; // cable height above the station floor
@@ -41,6 +42,8 @@ export class Lift {
   private wheels: THREE.Mesh[] = [];
   readonly loadZone: { x: number; z: number; r: number };
   readonly seatSpacing: number;
+  /** towers and station buildings you can crash into */
+  readonly obstacles: Obstacle[] = [];
   readonly chairWidth: number;
 
   constructor(def: LiftDef, hf: Heightfield) {
@@ -227,6 +230,7 @@ export class Lift {
       lad.position.set(0, h * 0.48, 0.5);
       tower.add(lad);
       tower.position.set(gx, gy, gz);
+      this.obstacles.push({ x: gx, z: gz, r: 0.75, kind: 'post' });
       tower.rotation.y = Math.atan2(this.right.x, this.right.y) - Math.PI / 2;
       this.group.add(tower);
     }
@@ -292,6 +296,13 @@ export class Lift {
       g.position.set(st.x, h, st.y);
       g.rotation.y = Math.atan2(this.u.x, this.u.y);
       this.group.add(g);
+      if (detach) {
+        this.obstacles.push({ x: st.x + this.u.x * back * 24, z: st.y + this.u.y * back * 24, r: 6, kind: 'building' });
+      } else {
+        const hx = st.x + this.right.x * (half + 5) + this.u.x * back * 3;
+        const hz = st.y + this.right.y * (half + 5) + this.u.y * back * 3;
+        this.obstacles.push({ x: hx, z: hz, r: 2.6, kind: 'building' });
+      }
     }
 
     // loading zone marker (blue board on the snow)
