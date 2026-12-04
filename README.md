@@ -19,7 +19,7 @@ Other scripts:
 | --- | --- |
 | `npm run build` | Type-checks (`tsc --noEmit`) and builds a static site into `dist/` |
 | `npm run preview` | Serves the production build locally |
-| `npm test` | Vitest unit tests (physics, lift timing, split timing) |
+| `npm test` | Vitest unit tests (physics, lift timing, split timing, multiplayer standings) |
 | `npm run typecheck` | TypeScript only |
 | `npx tsx scripts/courseStats.ts` | Prints run length, vertical drop and steepness for every route |
 
@@ -63,6 +63,23 @@ Every resort also has a Snow Park and the two-chairlift loop. Layouts are styliz
 - **Jump judge**: every real jump gets 1–3 stars for air, height, tricks and landing; a wipeout gets a single red star.
 - **Skier**: choose Slim racer, Classic or Big puffy coat on the title screen.
 - **Photo Mode**: free camera, depth of field, time-of-day and weather controls, PNG export.
+- **Race a Friend (online, 2–4 players)**: see below.
+
+## Multiplayer
+
+**Race a Friend** on the title screen. One player types a name and clicks **Create room**, which gives a 4-letter code and a **Copy invite link** button. The others open the link, or enter the code and click **Join**.
+
+- **Lobby**: the host picks the mode, resort, run, weather, time of day, contact on/off, E bursts (∞ / 3 / 5 / 10 / off), your own best-time ghost, and single race or best of 3 / 5. Everyone picks their own skier and jacket colour. The round starts with a 3-2-1 once everyone presses **Ready**. When the host switches resort, every player's game reloads into it and rejoins the room by itself.
+- **Modes**: **Race** (same start line, same gates, missed gates cost 5 s, first to the finish wins), **Snow Park battle** (90 s, most trick points wins), **Wolf tag** (one player is the white wolf, starts 1.5 s late and has to touch the others before they reach the finish; the role rotates every round).
+- **In the race**: opponents' skiers move smoothly (prediction plus error smoothing, not frame-by-frame snapping) and show every flip, grab, tuck and wipeout. Name tags show the live time gap; off-screen players get an edge arrow. A panel shows your position, the standings, E bursts left and slipstream. Splits compare you with your opponents.
+- **Contact**: a light side bump shoves you apart. Getting hit much faster, or someone landing on you from a jump, wipes you out. Each player's own computer decides their own wipeout, so it's fair despite lag. You can't be hit for 3 s after a respawn or getting up. Tucking right behind someone puts you in their **slipstream** (up to 40% less air drag).
+- **Everything else still works**: backflips and front flips, spins, grabs, mega jumps over the nets, forest shortcuts, the wolf in the woods, E speed bursts.
+- **After the finish** the camera follows whoever is still racing. Others get 45 s after the first finisher. The results card shows times, gaps, medals, top speed and best jump, plus **Rematch** (starts when everyone presses it) and **Back to lobby** (host).
+- `1`–`4` send emotes (GG, 😂, Catch me!, 👋). Pausing doesn't stop an online race. Map and photo mode are off during one.
+
+How it connects: peer-to-peer WebRTC data channels via [PeerJS](https://peerjs.com). The free public PeerJS server only introduces the players, then the host's browser relays positions (30 per second) to everyone. No game server and nothing to deploy. Some school or office networks block WebRTC; home networks and phone hotspots work.
+
+Testing locally without the internet: open `http://localhost:5173/?net=local` in two tabs of the same browser (the second one with `&room=CODE`). Rooms then run over `BroadcastChannel`.
 
 ## Controls
 
@@ -89,6 +106,7 @@ A frosted-glass **Shortcut Board** in the bottom-left always lists the keys for 
 | `Esc` / `P` | Pause |
 | `N` | Music on / off |
 | `F3` | Debug overlay (fps, speed, slope, edge angle, surface, grip) |
+| `1` `2` `3` `4` | Emotes in an online race |
 | `H` | Hide / show the Shortcut Board |
 
 ### On the lift
@@ -146,6 +164,7 @@ See [PLAN.md](PLAN.md) for the module map and phase checklist. In short:
 - `src/lifts/`: cable loop, towers, detachable stations, chair timing, boarding/riding/skipping
 - `src/modes/`: split / gate / finish timing, daily-challenge seeding
 - `src/ui/`: HUD, lift HUD, Shortcut Board, trail map, menus, i18n (EN / PL / IT)
+- `src/net/`: multiplayer (PeerJS / BroadcastChannel transports, room state and clock sync, remote skiers, race controller)
 - `src/audio/`: procedural Web Audio (wind, scrape, landings, gate clacks, lift clunks, bell, birds, rifugio chatter, generative ambient soundtrack)
 
 ## Saved data

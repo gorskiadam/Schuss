@@ -35,9 +35,12 @@ import { Menus, type DayStats, type ResultData } from '../ui/menus';
 import { t, setLang } from '../ui/i18n';
 import { h } from '../ui/dom';
 import { DAY, LIFTS, LANDMARKS, ROUTES, RESORT, altShift, resortKey, type WeatherId } from '../data/course';
+import { Multiplayer } from '../net/mp';
+import { TIME_MINUTES, type StartInfo, type MpKind } from '../net/room';
+import { colorsFor } from '../net/remote';
 
 type State = 'title' | 'skiing' | 'boarding' | 'lift' | 'summary' | 'results';
-type Mode = 'none' | 'free' | 'tt' | 'daily' | 'school' | 'park';
+type Mode = 'none' | 'free' | 'tt' | 'daily' | 'school' | 'park' | 'mp';
 
 /** the player is drawn bigger than life so you can see them at 180 km/h */
 const PLAYER_SCALE = 1.3;
@@ -121,10 +124,16 @@ export class Game {
   private padFlipPrev = 0;
   private lastGate: unknown = null;
   ghostModel!: SkierModel;
-  private pose: Pose = { ...DEFAULT_POSE };
+  pose: Pose = { ...DEFAULT_POSE };
+  /** online rooms (null until the UI is built) */
+  mp: Multiplayer | null = null;
+  mpKind: MpKind = 'race';
   private prevPos = new THREE.Vector3();
   private curPos = new THREE.Vector3();
   private renderPos = new THREE.Vector3();
+  get renderPosition() {
+    return this.renderPos;
+  }
 
   state: State = 'title';
   mode: Mode = 'none';
@@ -320,15 +329,21 @@ export class Game {
   }
 
   /** swap the player's body type (Slim / Classic / Big) */
-  setBuild(b: SkierBuild) {
+  private lookKey = '';
+  setBuild(b: SkierBuild, wolf = false) {
+    const key = `${b}|${this.settings.jacket ?? 0}|${wolf}`;
+    if (key === this.lookKey && this.model) return;
+    this.lookKey = key;
     const old = this.model;
-    const m = new SkierModel(PLAYER_COLORS, { build: b });
+    const m = new SkierModel(this.settings.jacket || wolf ? colorsFor(this.settings.jacket ?? 0, wolf) : PLAYER_COLORS, { build: b });
     if (old) {
       m.root.position.copy(old.root.position);
       m.root.quaternion.copy(old.root.quaternion);
       m.root.visible = old.root.visible;
       m.root.scale.copy(old.root.scale);
       this.scene.remove(old.root);
+      old.root.traverse((o) => (o as THREE.Mesh).geometry?.dispose());
+      for (const mt of old.materials) mt.dispose();
     } else m.root.scale.setScalar(PLAYER_SCALE);
     this.model = m;
     this.scene.add(m.root);
@@ -344,6 +359,7 @@ export class Game {
     this.board = new ShortcutBoard(this.input);
     this.board.canGetOff = () => this.canGetOff();
     this.board.canBoost = () => this.canBoost();
+    this.board.canEmote = () => this.mode === 'mp';
     this.board.onToggle = (c) => {
       this.settings.boardCollapsed = c;
       saveSettings(this.settings);
@@ -359,6 +375,7 @@ export class Game {
       startTimeTrial: (r) => this.startTimeTrial(r),
       startDaily: () => this.startDaily(),
       startPark: () => this.startPark(),
+      startMultiplayer: () => this.mp?.open(),
       setResort: (id) => {
         this.settings.resort = id;
         saveSettings(this.settings);
@@ -378,6 +395,7 @@ export class Game {
     this.uiRoot.append(this.hud.el, this.liftHud.el, this.liftHud.badge, this.board.el, this.board.chip, this.menus.root, this.debugEl, this.veil);
     this.board.setCollapsed(this.settings.boardCollapsed);
     this.board.render();
+    this.mp = new Multiplayer(this, this.uiRoot);
   }
 
   // ======================================================== settings
@@ -446,7 +464,9 @@ export class Game {
     }
     this.input.poll();
     this.handleGlobalKeys();
-    const frozen = this.paused || this.mapOpen || this.photo || this.menuBlocks();
+    this.mp?.frame(dt);
+    // online races can't be frozen: the pause menu just sits on top
+    const frozen = (this.paused && this.mode !== 'mp') || this.mapOpen || this.photo || this.menuBlocks();
     if (this.photo) this.updatePhoto(dt);
     else if (!frozen) {
       this.simTime += dt;
@@ -468,6 +488,7 @@ export class Game {
       }
     }
     this.updateWorldVisuals(dt, frozen);
+    this.mp?.lateUpdate();
     this.render();
     this.board.syncHeld();
     this.input.endFrame();
@@ -542,12 +563,13 @@ export class Game {
       this.pause();
       return;
     }
-    if (inp.pressed('map')) {
-      this.openMap();
-      return;
-    }
-    if (inp.pressed('photo')) {
-      this.enterPhoto();
+    if (inp.pressed('map') || inp.pressed('photo')) {
+      if (this.mode === 'mp') {
+        this.hud.toast(t('mp.noPause'));
+        return;
+      }
+      if (inp.pressed('map')) this.openMap();
+      else this.enterPhoto();
       return;
     }
     if (inp.pressed('camera')) {
@@ -573,7 +595,18 @@ export class Game {
   }
 
   // ======================================================== title
-  goTitle() {
+  /** the title flyover without the title menu (multiplayer lobby backdrop) */
+  showLobbyBackdrop() {
+    if (this.state !== 'title' || this.mode !== 'none') this.goTitle(false);
+    this.menuScreen = 'sub';
+  }
+
+  goTitle(showMenu = true) {
+    if (showMenu && this.mp?.active && this.mode === 'mp') {
+      // quitting from an online race leaves the room
+      this.mp.leave();
+      return;
+    }
     this.saveLifetime();
     this.state = 'title';
     this.mode = 'none';
@@ -597,7 +630,10 @@ export class Game {
     this.clock = 16 * 60 + 52;
     this.day.setTime(this.clock);
     this.props.setWindowGlow(0.8);
-    this.showTitleMenu();
+    this.body.draft = 0;
+    this.setBuild(this.settings.build ?? 'classic');
+    this.model.root.visible = false;
+    if (showMenu) this.showTitleMenu();
     this.audio.setPaused(false);
   }
 
@@ -684,12 +720,17 @@ export class Game {
     }
   }
 
+  /** Snow Park scoring: the park mode and the online park battle */
+  parkish() {
+    return this.mode === 'park' || (this.mode === 'mp' && this.mpKind === 'park');
+  }
+
   private updateParkMode() {
-    if (this.mode !== 'park') {
+    if (!this.parkish()) {
       this.hud.setScore(null, 0);
       return;
     }
-    if (this.parkScore > this.parkBest) {
+    if (this.parkScore > this.parkBest && this.mode === 'park') {
       this.parkBest = this.parkScore;
       const all = store.bests();
       all[resortKey('park.score')] = { time: this.parkScore, splits: [], date: todayKey() };
@@ -857,6 +898,74 @@ export class Game {
     this.hud.center(t('park.title'), t('park.hint'), 3200);
   }
 
+  // ======================================================== multiplayer
+  /** an online round starts: same conditions, same start line, one slot each */
+  startMpRace(info: StartInfo, slot: number, wolf: boolean) {
+    this.beginMode('mp');
+    const s = info.settings;
+    this.mpKind = s.kind;
+    this.dayStats = emptyDay();
+    this.setConditions(s.weather, TIME_MINUTES[s.time]);
+    const n = Math.max(1, info.order.length);
+    const lateral = (slot - (n - 1) / 2) * 3.6;
+    const put = (r: Route, at: number) => {
+      const p = r.pointAt(at);
+      const yaw = Math.atan2(p.tx, p.tz);
+      const x = p.x - p.tz * lateral, z = p.z + p.tx * lateral;
+      this.spawn(x, z, yaw, 0);
+      this.setCheckpoint(x, z, yaw, this.world.routes.indexOf(r), at);
+    };
+    this.parkScore = 0;
+    if (s.kind === 'park') {
+      this.parkBest = (store.bests()[resortKey('park.score')]?.time as number | undefined) ?? 0;
+      put(this.routeById('park'), 8);
+      this.countdown = 1;
+      return;
+    }
+    const r = this.routeById(s.route);
+    const tm = r.def.timing!;
+    this.ttRouteId = s.route;
+    const startS = tm.start * r.length;
+    const finishS = tm.finish * r.length;
+    this.timer = new RunTimer({
+      startS,
+      finishS,
+      splits: tm.splits.map((f) => f * r.length).filter((x) => x > startS + 30 && x < finishS - 20),
+      gates: r.gates.filter((g) => g.s > startS + 20).map((g) => ({ s: g.s, offset: g.offset, width: g.width })),
+    });
+    this.medals = { ...tm.medals };
+    this.timedRoute = r;
+    const key = this.bestKey();
+    this.bestRecord = store.bests()[key] ?? null;
+    this.ghostFrames = s.ghosts ? store.ghost(key) : null;
+    this.ghostRec.reset();
+    put(r, Math.max(2, startS + 1.5 - (wolf ? 9 : 0)));
+    this.countdown = 1;
+    this.runClock = 0;
+  }
+
+  /** the round is over: hand the screen to the results card */
+  endMpRace() {
+    this.state = 'results';
+    this.paused = false;
+    this.mapOpen = false;
+    this.hud.clearTransient();
+    this.hud.showSkiing(false);
+    this.hud.setTimer(null);
+    this.hud.setScore(null, 0);
+    this.hud.setBalance(null);
+    this.hud.setJumpCharge(null);
+    this.ghostModel.root.visible = false;
+    this.body.draft = 0;
+  }
+
+  /** metres along the race (or park) line, for gaps and standings */
+  mpProgress(): number {
+    const r = this.timedRoute ?? (this.mpKind === 'park' ? this.routeById('park') : null);
+    if (!r) return 0;
+    return this.proj[this.world.routes.indexOf(r)]?.s ?? 0;
+  }
+
   private spawnParkTop() {
     const r = this.routeById('park');
     const p = r.pointAt(8);
@@ -916,6 +1025,7 @@ export class Game {
     this.crashHandled = false;
     this.hud.toast(t('hud.respawn'));
     if (this.mode === 'free') this.freeTimerValid = false;
+    if (this.mode === 'mp') this.mp?.protect(3);
     this.rig.reset();
   }
 
@@ -927,6 +1037,14 @@ export class Game {
     }
     if (this.mode === 'school') {
       this.startSchool();
+      return;
+    }
+    if (this.mode === 'mp') {
+      if (this.mp?.done) return;
+      if (this.mpKind === 'park') {
+        this.spawnParkTop();
+        this.mp?.protect(3);
+      } else this.respawn();
       return;
     }
     if (this.mode === 'park') {
@@ -948,6 +1066,7 @@ export class Game {
   private readInput(): SkierInput {
     const inp = this.input;
     if (this.countdown > 0 || this.state !== 'skiing') return { steer: 0, push: false, brake: false, tuck: false, jumpHeld: false };
+    if (this.mode === 'mp' && (this.paused || this.mp?.done)) return { steer: 0, push: false, brake: !!this.mp?.done, tuck: false, jumpHeld: false };
     return {
       steer: inp.steer(),
       push: inp.held('push'),
@@ -961,7 +1080,7 @@ export class Game {
     const now = performance.now();
     this.arrowSeq.push({ k, t: now });
     if (this.arrowSeq.length > 3) this.arrowSeq.shift();
-    if (this.state !== 'skiing' || this.countdown > 0) return;
+    if (this.state !== 'skiing' || this.countdown > 0 || this.paused) return;
     const n = this.arrowSeq.length;
     if (n < 2) return;
     const a = this.arrowSeq[n - 2];
@@ -989,7 +1108,8 @@ export class Game {
 
   private updateBoost(dt: number) {
     const b = this.body;
-    if (this.input.pressed('boost') && this.countdown <= 0 && b.burst()) {
+    if (this.input.pressed('boost') && this.countdown <= 0 && !this.paused && (this.mp?.canBurst() ?? true) && b.burst()) {
+      this.mp?.usedBurst();
       this.audio.whoosh();
       this.rig.addShake(0.12);
       this.boostSmooth = Math.max(this.boostSmooth, 0.6);
@@ -1000,8 +1120,27 @@ export class Game {
   }
 
   private updateSkiing(dt: number) {
+    // online countdown runs on the shared clock so everyone goes at the same moment
+    if (this.mode === 'mp' && this.mp && !this.mp.went) {
+      if (this.mp.countdown()) {
+        this.countdown = 1;
+        this.placeModel(1);
+        this.rig.skiing(dt, this.skierView(), this.timedRoute, this.proj[0]?.s ?? 0);
+        this.hud.setSpeed(0);
+        this.hud.setAlt(this.body.pos.y);
+        this.hud.setTimer(this.mpKind === 'park' ? null : 0);
+        for (const lift of this.lifts) lift.update(dt);
+        return;
+      }
+      this.countdown = 0;
+      if (this.timer) {
+        this.timer.start(0);
+        // the wolf starts late: its clock starts with everybody else's
+        this.runClock = Math.max(0, this.mp.raceTime());
+      }
+    }
     // countdown (time trial)
-    if (this.countdown > 0) {
+    if (this.countdown > 0 && this.mode !== 'mp') {
       const before = Math.ceil(this.countdown - 0.6);
       this.countdown -= dt;
       const after = Math.ceil(this.countdown - 0.6);
@@ -1030,7 +1169,7 @@ export class Game {
     this.updateBoost(dt);
     this.padFlip();
     // tricks are always on in the Snow Park (charged jumps unlock them everywhere); the park has a speed check
-    this.body.tricksAlways = this.mode === 'park';
+    this.body.tricksAlways = this.parkish();
     const onPark = this.curRoute >= 0 && this.world.routes[this.curRoute].def.id === 'park';
     this.body.softCap = onPark ? 16 : 0;
     const input = this.readInput();
@@ -1103,6 +1242,8 @@ export class Game {
   }
 
   private skierView() {
+    const sv = this.mode === 'mp' ? this.mp?.spectateView() : null;
+    if (sv) return sv;
     const b = this.body;
     return {
       pos: this.renderPos,
@@ -1197,6 +1338,7 @@ export class Game {
 
   private afterStep(dt: number, prevY: number, px: number, pz: number) {
     this.updateProjections();
+    if (this.mode === 'mp') this.mp?.contacts(dt);
     const b = this.body;
     // stats
     const dxz = Math.hypot(b.pos.x - px, b.pos.z - pz);
@@ -1289,8 +1431,14 @@ export class Game {
         }
       } else if (e.type === 'split') {
         const bs = best?.splits?.[e.index];
-        const d = splitDelta(e.time, bs);
-        this.hud.showSplit(`${t('hud.split')} ${e.index + 1}`, e.time, d);
+        let d = splitDelta(e.time, bs);
+        let label = `${t('hud.split')} ${e.index + 1}`;
+        const vs = this.mode === 'mp' ? this.mp?.split(e.index, e.time) : null;
+        if (vs) {
+          d = vs.delta;
+          label += ` · ${t('mp.vs', { name: vs.vs })}`;
+        }
+        this.hud.showSplit(label, e.time, d);
         this.audio.splitChime(d === null || d <= 0);
       } else if (e.type === 'finish') {
         this.onFinish(e.time, e.raw, e.penalty);
@@ -1317,6 +1465,21 @@ export class Game {
       this.hud.center(formatTime(time), isBest ? t('hud.newbest') : t('hud.improve'), 3500);
       this.lifetime.runs++;
       this.saveProfile();
+      return;
+    }
+    if (this.mode === 'mp') {
+      const key = this.bestKey();
+      const prev = store.bests()[key];
+      if (!prev || time < prev.time) {
+        const all = store.bests();
+        all[key] = { time, splits: [...(this.timer?.splitTimes ?? [])], date: todayKey() };
+        store.saveBests(all);
+        store.saveGhost(key, this.ghostRec.frames);
+      }
+      const m = medalFor(time, this.medals);
+      this.hud.center(formatTime(time), m ? t('tt.medal.' + m) : t('mp.finished'), 2600);
+      this.lifetime.runs++;
+      this.mp?.localFinish(time, raw, penalty);
       return;
     }
     // time trial / daily
@@ -1398,7 +1561,9 @@ export class Game {
       } else if (e.type === 'crash') {
         this.audio.tumble();
         if (e.jump) this.judgeJump(e.jump, true);
-        this.hud.center(e.reason === 'wolf' ? t('wolf.caught') : t('hud.crash'), '', 1600);
+        if (e.reason !== 'player' && !(this.mode === 'mp' && e.reason === 'wolf' && this.mpKind === 'tag')) {
+          this.hud.center(e.reason === 'wolf' ? t('wolf.caught') : t('hud.crash'), '', 1600);
+        }
         this.dayStats.crashes++;
         this.lifetime.crashes++;
         this.rig.addShake(1);
@@ -1425,6 +1590,7 @@ export class Game {
     }
     if (b.crashTime > 1.5 && (b.speed < 2.5 || b.crashTime > 4) && !this.crashHandled) {
       this.crashHandled = true;
+      if (this.mode === 'mp') this.mp?.protect(2.5);
       const hf = this.world.hf;
       const near = this.curRoute >= 0;
       // free riding in the forest is fine: only rock faces and cliffs send you back
@@ -1508,7 +1674,8 @@ export class Game {
     stars = Math.max(1, Math.min(3, stars));
     const label = t(stars === 3 ? 'judge.3' : stars === 2 ? 'judge.2' : 'judge.1');
     let pts = 0;
-    if (this.mode === 'park') {
+    this.mp?.noteStars(stars);
+    if (this.parkish() && !(this.mode === 'mp' && this.mp?.done)) {
       pts = Math.round((j.airTime * 120 + j.height * 30 + Math.floor(spinDeg / 170) * 250 + Math.abs(j.flips) * 600 + (j.grab > 0.25 ? 150 : 0) + (j.switchLanding ? 100 : 0)) * (0.5 + stars * 0.5));
       this.parkScore += pts;
     }
@@ -1553,7 +1720,7 @@ export class Game {
     const b = this.body;
     if (b.crashed) return this.hud.prompt(null);
     if (!b.grounded && b.airTime > 0.45 && b.airPitch > 0.32) return this.hud.prompt(t('hud.leanfwd'), keyLabel(this.input.bindings.push[0]));
-    if (this.curRoute < 0 && (this.mode === 'tt' || this.mode === 'daily') && !this.wildlife.chasing) {
+    if (this.curRoute < 0 && (this.mode === 'tt' || this.mode === 'daily' || (this.mode === 'mp' && this.mpKind !== 'park' && !this.mp?.done)) && !this.wildlife.chasing) {
       return this.hud.prompt(t('hud.offcourse'), keyLabel(this.input.bindings.respawn[0]));
     }
     // loading zone hint near the bottom stations
@@ -1994,6 +2161,21 @@ export class Game {
   // ======================================================== overlays
   pause() {
     if (this.state === 'title' || this.state === 'summary' || this.state === 'results') return;
+    if (this.mode === 'mp') {
+      this.paused = true;
+      this.hud.clearCenter();
+      this.menus.pause({
+        resume: () => this.resume(),
+        restart: null,
+        map: null,
+        settings: () => this.menus.settings(() => this.pause()),
+        endDay: null,
+        giveUp: this.mp?.done ? null : () => { this.resume(); this.mp?.giveUp(); },
+        quit: () => this.mp?.leave(),
+        online: true,
+      });
+      return;
+    }
     this.paused = true;
     this.audio.setPaused(true);
     this.hud.clearCenter();

@@ -10,6 +10,7 @@ import { loadSettings, browserLang, saveSettings } from './core/settings';
 import { t, setLang } from './ui/i18n';
 import { FACT_KEYS, selectResort } from './data/course';
 import { load } from './core/save';
+import { savedSession, cleanCode } from './net/room';
 
 async function boot() {
   const settings = loadSettings();
@@ -61,6 +62,9 @@ async function boot() {
       dev.installDevHelpers(game);
     }
     game.start();
+    // multiplayer: an invite link (?room=ABCD) or a room we were in before a resort reload
+    const roomParam = new URLSearchParams(location.search).get('room');
+    if (roomParam || savedSession()) game.mp?.open(cleanCode(roomParam ?? ''));
     // keep the fact up briefly so the bar reaches 100%
     setTimeout(() => {
       document.getElementById('loading')!.classList.add('done');

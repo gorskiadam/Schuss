@@ -96,7 +96,7 @@ export interface PhysicsEnv {
   collide?(x: number, z: number, px: number, pz: number): CollisionResult | null;
 }
 
-export type CrashReason = 'landing' | 'tree' | 'rock' | 'wall' | 'wolf';
+export type CrashReason = 'landing' | 'tree' | 'rock' | 'wall' | 'wolf' | 'player';
 
 /** what happened in the air, for the jump judge and trick scoring */
 export interface JumpStats {
@@ -185,6 +185,8 @@ export class SkierBody {
   private air = { spin: 0, grab: 0, height: 0, x0: 0, z0: 0, charged: false };
   /** extra drag above this speed (park speed check); 0 = off */
   softCap = 0;
+  /** 0..1 slipstream behind another skier (multiplayer): cuts air drag by up to 40% */
+  draft = 0;
   /** a lone burst of speed when crashing so the tumble direction can be animated */
   crashSpeed = 0;
   crashYaw = 0;
@@ -397,7 +399,7 @@ export class SkierBody {
     // friction, drag, sink, skid scrub, brake (all opposing in-plane motion)
     const ps = Math.hypot(va, vl);
     if (ps > 1e-4) {
-      const cda = CDA_STAND + (CDA_TUCK - CDA_STAND) * tuck + this.braking * 0.15;
+      const cda = (CDA_STAND + (CDA_TUCK - CDA_STAND) * tuck + this.braking * 0.15) * (1 - 0.4 * this.draft);
       const dec =
         sp.friction * G * n.y +
         dragDecel(ps, cda) +
@@ -494,7 +496,7 @@ export class SkierBody {
     this.airTime += dt;
     this.vel.y -= G * dt;
     const s = Math.hypot(this.vel.x, this.vel.y, this.vel.z);
-    const cda = CDA_STAND + (CDA_TUCK - CDA_STAND) * this.tuckAmt;
+    const cda = (CDA_STAND + (CDA_TUCK - CDA_STAND) * this.tuckAmt) * (1 - 0.4 * this.draft);
     const k = Math.max(0, s - dragDecel(s, cda) * dt) / (s || 1);
     this.vel.x *= k;
     this.vel.y *= k;

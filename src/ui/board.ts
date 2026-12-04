@@ -9,7 +9,7 @@ interface Item {
   actions: Action[];
   label: string;
   /** special non-key input */
-  special?: 'drag' | 'stick' | 'photoMove' | 'tricks' | 'flips';
+  special?: 'drag' | 'stick' | 'photoMove' | 'tricks' | 'flips' | 'emotes';
   dim?: () => boolean;
 }
 
@@ -22,6 +22,7 @@ export class ShortcutBoard {
   private items: Record<BoardCtx, Item[]>;
   canGetOff = () => false;
   canBoost = () => true;
+  canEmote = () => false;
   onToggle: (collapsed: boolean) => void = () => {};
 
   constructor(input: Input) {
@@ -38,6 +39,7 @@ export class ShortcutBoard {
         { actions: ['boost'], label: 'key.boost' },
         { actions: [], label: 'key.flips', special: 'flips' },
         { actions: [], label: 'key.tricks', special: 'tricks' },
+        { actions: [], label: 'key.emotes', special: 'emotes', dim: () => !this.canEmote() },
         { actions: ['respawn'], label: 'key.respawn' },
         { actions: ['restart'], label: 'key.restart' },
         { actions: ['camera'], label: 'key.camera' },
@@ -109,6 +111,7 @@ export class ShortcutBoard {
       if (pad) return [h('span', { class: 'kc pad' }, 'RS ↓↑'), h('span', { class: 'kc pad' }, 'RS ↑↓')];
       return [h('span', { class: 'kc' }, '↓ ↑'), h('span', { class: 'kc' }, '↑ ↓')];
     }
+    if (item.special === 'emotes') return ['1', '2', '3', '4'].map((k) => h('span', { class: 'kc' }, k));
     if (item.special === 'tricks') {
       if (pad) return [h('span', { class: 'kc pad' }, 'LS'), h('span', { class: 'kc pad X' }, 'X'), h('span', { class: 'kc pad B' }, 'B'), h('span', { class: 'kc pad' }, 'RT')];
       const b = this.input.bindings;

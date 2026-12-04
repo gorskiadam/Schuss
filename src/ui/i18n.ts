@@ -1,5 +1,6 @@
 // All UI text lives here. EN / PL / IT.
 import type { Lang } from '../core/settings';
+import { MP_EN, MP_PL, MP_IT } from './i18nMp';
 
 type Dict = Record<string, string>;
 
@@ -909,6 +910,9 @@ const it: Dict = {
   'key.flips': 'In volo: backflip / front flip, poi W/S per l\'equilibrio',
 };
 
+Object.assign(en, MP_EN);
+Object.assign(pl, MP_PL);
+Object.assign(it, MP_IT);
 const DICTS: Record<Lang, Dict> = { en, pl, it };
 let current: Lang = 'en';
 const listeners: (() => void)[] = [];

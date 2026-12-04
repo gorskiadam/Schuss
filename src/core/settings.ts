@@ -23,6 +23,8 @@ export interface Settings {
   weather: 'bluebird' | 'snow' | 'fog' | 'random';
   resort: string;
   build: 'slim' | 'classic' | 'big';
+  /** jacket colour index (multiplayer look, used everywhere) */
+  jacket: number;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -45,6 +47,7 @@ export const DEFAULT_SETTINGS: Settings = {
   weather: 'bluebird',
   resort: 'cortina',
   build: 'classic',
+  jacket: 0,
 };
 
 export interface QualityPreset {
@@ -97,7 +100,7 @@ export function detectQuality(): Quality {
 }
 
 export function loadSettings(): Settings {
-  const s = load<Settings>('settings', { ...DEFAULT_SETTINGS });
+  const s = { ...DEFAULT_SETTINGS, ...load<Settings>('settings', { ...DEFAULT_SETTINGS }) };
   if (!s.bindings) s.bindings = {};
   if (!['en', 'pl', 'it'].includes(s.lang)) s.lang = 'en';
   return s;

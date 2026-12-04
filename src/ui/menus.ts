@@ -23,6 +23,7 @@ export interface MenuApi {
   startTimeTrial: (route: string) => void;
   startDaily: () => void;
   startPark: () => void;
+  startMultiplayer: () => void;
   /** switch resort (rebuilds the mountain) */
   setResort: (id: string) => void;
   setBuild: (b: 'slim' | 'classic' | 'big') => void;
@@ -88,6 +89,11 @@ export class Menus {
     this.isOpen = true;
   }
 
+  /** show a screen built elsewhere (multiplayer lobby / results) with keyboard navigation */
+  custom(el: HTMLElement, back: (() => void) | null) {
+    this.show(el, back);
+  }
+
   close() {
     this.current?.remove();
     this.current = null;
@@ -144,6 +150,7 @@ export class Menus {
           mode('menu.timetrial', 'menu.timetrial.desc', () => this.runSelect(() => this.title(onSettings, onStats))),
           mode('menu.daily', 'menu.daily.desc', () => this.daily(() => this.title(onSettings, onStats))),
           mode('menu.park', 'menu.park.desc', a.startPark),
+          mode('menu.mp', 'menu.mp.desc', a.startMultiplayer),
         ),
         h('div', { class: 'pickers' },
           h('div', { class: 'picker' }, h('span', { class: 'pk' }, t('menu.resort')),
@@ -287,17 +294,19 @@ export class Menus {
   }
 
   // ---------------- pause ----------------
-  pause(opts: { resume: () => void; restart: (() => void) | null; map: () => void; settings: () => void; endDay: (() => void) | null; quit: () => void }) {
+  pause(opts: { resume: () => void; restart: (() => void) | null; map: (() => void) | null; settings: () => void; endDay: (() => void) | null; quit: () => void; giveUp?: (() => void) | null; online?: boolean }) {
     const a = this.api;
     const b = (label: string, fn: () => void, primary = false) =>
       h('button', { class: `btn ${primary ? 'primary' : ''}`, onclick: () => { a.click(); fn(); } }, label);
     const el = h('div', { class: 'screen dim' },
       h('div', { class: 'panel glass', style: { width: '360px' } },
         h('h2', null, t('menu.paused')),
+        opts.online ? h('p', { class: 'sub' }, t('mp.pauseNote')) : null,
         h('div', { class: 'col', style: { marginTop: '16px' } },
           b(t('menu.resume'), opts.resume, true),
           opts.restart ? b(t('menu.restart'), opts.restart) : null,
-          b(t('menu.map'), opts.map),
+          opts.map ? b(t('menu.map'), opts.map) : null,
+          opts.giveUp ? b(t('mp.giveUp'), opts.giveUp) : null,
           b(t('menu.settings'), opts.settings),
           opts.endDay ? b(t('menu.endday'), opts.endDay) : null,
           b(t('menu.quit'), opts.quit))));
