@@ -690,7 +690,7 @@ export class Game {
 
   private updateWildlife(dt: number) {
     // Wolf Pack has its own wolves
-    this.wildlife.enabled = !(this.mode === 'mp' && this.mpKind === 'pack');
+    this.wildlife.enabled = !(this.mode === 'mp' && (this.mpKind === 'pack' || this.mpKind === 'teamtag'));
     const b = this.body;
     const hf = this.world.hf;
     const onPiste = this.curRoute >= 0 && hf.pisteAt(b.pos.x, b.pos.z) > 0.35;
@@ -980,9 +980,10 @@ export class Game {
       timing: {
         startS,
         finishS,
-        splits: tm.splits.map((f) => f * r.length).filter((x) => x > startS + 30 && x < finishS - 20),
+        // timed team modes run laps on the clock: no split times
+        splits: s.kind === 'pack' || s.kind === 'teamtag' ? [] : tm.splits.map((f) => f * r.length).filter((x) => x > startS + 30 && x < finishS - 20),
         // Wolf Pack: no gates, just get down alive
-        gates: s.kind === 'pack' ? [] : r.gates.filter((g) => g.s > startS + 20).map((g) => ({ s: g.s, offset: g.offset, width: g.width })),
+        gates: s.kind === 'pack' || s.kind === 'teamtag' ? [] : r.gates.filter((g) => g.s > startS + 20).map((g) => ({ s: g.s, offset: g.offset, width: g.width })),
       },
     };
   }
@@ -1510,7 +1511,7 @@ export class Game {
       this.saveProfile();
       return;
     }
-    if (this.mode === 'mp' && this.mpKind === 'pack') {
+    if (this.mode === 'mp' && (this.mpKind === 'pack' || this.mpKind === 'teamtag')) {
       this.mp?.packLap();
       this.mpLoopTop();
       return;

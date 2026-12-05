@@ -3,7 +3,7 @@
 import * as THREE from 'three';
 import type { Game } from '../core/game';
 import {
-  Room, newCode, myId, savedSession, clearSession, PARK_SECONDS, WOLF_DELAY, FINISH_GRACE, TEAM_JACKET, isTeamKind, packSeconds,
+  Room, newCode, myId, savedSession, clearSession, PARK_SECONDS, WOLF_DELAY, FINISH_GRACE, TEAM_JACKET, isTeamKind, isTimedTeamKind, packSeconds,
   type StartInfo, type Standing, type MpEvent, type Profile, type PlayerResult, type RoomSettings, type Player, type TeamResult,
 } from './room';
 import { RemoteSkier, packSnap, FLAG, jacketCss } from './remote';
@@ -175,7 +175,22 @@ export class Multiplayer {
   }
 
   get isWolf() {
-    return !!this.info && this.info.wolfId === this.room?.me;
+    return !!this.info && !!this.room && this.wolfOf(this.room.me);
+  }
+
+  /** is this player a wolf right now? (Team Wolf Tag: the whole wolf team) */
+  wolfOf(id: string): boolean {
+    const info = this.info;
+    const room = this.room;
+    if (!info || !room) return false;
+    if (info.settings.kind === 'teamtag') return (room.player(id)?.team ?? 0) === room.tagWolf;
+    return info.wolfId === id;
+  }
+
+  /** Team Wolf Tag: these two are on opposite teams */
+  private rivals(a: string, b: string): boolean {
+    const room = this.room!;
+    return (room.player(a)?.team ?? 0) !== (room.player(b)?.team ?? 0);
   }
 
   // ================================================================== entry / lobby
@@ -395,7 +410,7 @@ export class Multiplayer {
     for (const p of room.state.players) {
       if (p.id === room.me) continue;
       const r = this.remotes.get(p.id);
-      if (r) r.setLook(p.build, this.jacketOf(p), this.info?.wolfId === p.id);
+      if (r) r.setLook(p.build, this.jacketOf(p), this.wolfOf(p.id));
     }
     if (this.info) this.g.setBuild(this.g.settings.build, this.isWolf, isTeamKind(this.kind) ? this.jacketOf(room.mePlayer) : undefined);
     else this.g.setBuild(this.g.settings.build);
@@ -417,10 +432,10 @@ export class Multiplayer {
       if (!p) continue;
       let r = this.remotes.get(id);
       if (!r) {
-        r = new RemoteSkier(id, this.g.scene, p.build, this.jacketOf(p), id === s.wolfId, 1.3);
+        r = new RemoteSkier(id, this.g.scene, p.build, this.jacketOf(p), this.wolfOf(id), 1.3);
         this.remotes.set(id, r);
       }
-      r.setLook(p.build, this.jacketOf(p), id === s.wolfId);
+      r.setLook(p.build, this.jacketOf(p), this.wolfOf(id));
       this.hist.set(id, []);
       this.ensureTag(id);
     }
@@ -436,7 +451,7 @@ export class Multiplayer {
         this.bots.set(id, new BotDriver({
           id, tier: p.bot, kind: s.settings.kind, route: course.route, hf: this.g.world.hf, hash: this.g.forest.hash,
           slot: i, players: s.order.length, startS: course.startS, timing: course.timing, boosts: s.settings.boost,
-          isWolf: id === s.wolfId, seed: hashStr(id) + s.round * 7919, packSeconds: packSeconds(s.settings),
+          isWolf: this.wolfOf(id), seed: hashStr(id) + s.round * 7919, packSeconds: packSeconds(s.settings),
         }));
       });
     }
@@ -456,10 +471,15 @@ export class Multiplayer {
       this.went = false;
     }
     const kindName = t('mp.kind.' + s.settings.kind);
-    const sub = s.settings.kind === 'tag' && !this.isWolf ? t('mp.runFromWolf')
+    const myTeam = room.mePlayer.team ?? 0;
+    const teamName = (tm: number) => t('mp.team.' + (tm ? 'red' : 'blue'));
+    const sub = s.settings.kind === 'teamtag'
+      ? (this.isWolf ? t('mp.ttag.hunt', { team: teamName(myTeam ? 0 : 1) }) : t('mp.ttag.run', { team: teamName(myTeam ? 0 : 1) }))
+      : s.settings.kind === 'tag' && !this.isWolf ? t('mp.runFromWolf')
       : s.settings.kind === 'pack' ? t('mp.pack.hint', { team: t('mp.team.' + (room.mePlayer.team ? 'red' : 'blue')), min: Math.round(packSeconds(s.settings) / 60) })
       : t('mp.round', { n: s.round });
-    this.g.hud.center(this.isWolf ? t('mp.youAreWolf') : kindName, sub, s.settings.kind === 'pack' ? 3600 : 2400);
+    const head = s.settings.kind === 'teamtag' ? (this.isWolf ? t('mp.ttag.youWolves') : t('mp.ttag.youRun')) : this.isWolf ? t('mp.youAreWolf') : kindName;
+    this.g.hud.center(head, sub, isTimedTeamKind(s.settings.kind) ? 3600 : 2400);
     this.panel.classList.remove('hidden');
   }
 
@@ -576,13 +596,16 @@ export class Multiplayer {
       this.g.audio.bell();
       this.finishWith({ status: 'ok', time: PARK_SECONDS, raw: PARK_SECONDS, penalty: 0, score: g.parkScore });
     }
-    // Wolf Pack clock
-    if (this.kind === 'pack' && this.went && !this.done && rt >= packSeconds(this.info!.settings)) {
+    // Wolf Pack / Team Wolf Tag clock
+    if (isTimedTeamKind(this.kind) && this.went && !this.done && rt >= packSeconds(this.info!.settings)) {
       const secs = packSeconds(this.info!.settings);
       const n = room.packCaught.get(room.me) ?? 0;
-      this.g.hud.center(t('mp.timeUp'), n ? t('mp.pack.youCaughtN', { n }) : t('mp.pack.neverCaught'), 2500);
+      const sub = this.kind === 'teamtag'
+        ? (this.isWolf ? t('mp.ttag.endWolves') : t('mp.ttag.endSafe'))
+        : n ? t('mp.pack.youCaughtN', { n }) : t('mp.pack.neverCaught');
+      this.g.hud.center(t('mp.timeUp'), sub, 2500);
       this.g.audio.bell();
-      this.finishWith({ status: 'ok', time: secs, raw: secs, penalty: 0, score: 0, dist: this.packDist() });
+      this.finishWith({ status: 'ok', time: secs, raw: secs, penalty: 0, score: room.scores.get(room.me) ?? 0, dist: this.packDist() });
     }
     if (this.kind === 'park' && g.parkScore !== this.lastScore) {
       this.lastScore = g.parkScore;
@@ -669,6 +692,15 @@ export class Multiplayer {
       const dy = b.pos.y - p.y;
       const d = Math.hypot(dx, dz);
       if (d > CONTACT_R || Math.abs(dy) > 1.9) continue;
+      // Team Wolf Tag: a wolf touching us (we're the runner) is a tag; the host checks it and swaps the teams
+      if (kind === 'teamtag' && this.rivals(id, room.me)) {
+        if (!this.isWolf && this.wolfOf(id) && !r.crashed && !myImmune && room.tagOpen() && (this.contactCool.get(id) ?? 0) <= 0) {
+          this.contactCool.set(id, 1);
+          if (room.isHost) room.hostTag(id, room.me);
+          else room.sendEvent({ e: 'caught', by: id });
+        }
+        continue;
+      }
       // Wolf Tag: the runner's computer decides the catch
       if (kind === 'tag' && id === info.wolfId && !myImmune && !r.immune && !r.crashed) {
         this.caught = true;
@@ -772,11 +804,19 @@ export class Multiplayer {
       }
       const charging = this.packSim ? this.packSim.wolves.flatMap((w, i) => (w.mood === 1 ? [{ w, i }] : [])) : null;
       for (const bot of this.bots.values()) {
-        const others = list.filter((o) => o.id !== bot.id && (!bot.isWolf || o.id !== info.wolfId));
+        const tt = info.settings.kind === 'teamtag';
+        // Team Wolf Tag: a wolf hunts the other team; a runner keeps away from the nearest wolf
+        const others = tt
+          ? list.filter((o) => o.id !== bot.id && (!bot.isWolf || this.rivals(o.id, bot.id)))
+          : list.filter((o) => o.id !== bot.id && (!bot.isWolf || o.id !== info.wolfId));
+        const nearestWolf = tt && !bot.isWolf
+          ? list.filter((o) => this.wolfOf(o.id) && !o.out).sort((a, c) =>
+            Math.hypot(a.x - bot.body.pos.x, a.z - bot.body.pos.z) - Math.hypot(c.x - bot.body.pos.x, c.z - bot.body.pos.z))[0] ?? null
+          : null;
         const ctx: BotContext = {
           raceTime: rt,
           others,
-          wolf: info.settings.kind === 'tag' && !bot.isWolf ? list.find((o) => o.id === info.wolfId) ?? null : null,
+          wolf: tt ? nearestWolf : info.settings.kind === 'tag' && !bot.isWolf ? list.find((o) => o.id === info.wolfId) ?? null : null,
           wolves: charging?.map(({ w, i }) => ({ i, x: w.x, z: w.z, vx: Math.sin(w.yaw) * w.speed, vz: Math.cos(w.yaw) * w.speed, mine: w.target === bot.id })),
           roamers: this.packSim?.wolves.filter((w) => w.mood === 0 && Math.abs(w.x - bot.body.pos.x) < 45 && Math.abs(w.z - bot.body.pos.z) < 45),
         };
@@ -818,6 +858,11 @@ export class Multiplayer {
       if (o.id === bot.id || o.out) continue;
       const dx = b.pos.x - o.x, dz = b.pos.z - o.z;
       if (dx * dx + dz * dz > CONTACT_R * CONTACT_R || Math.abs(b.pos.y - o.y) > 1.9) continue;
+      // Team Wolf Tag: a bot runner touched by a wolf (the host decides straight away)
+      if (kind === 'teamtag' && this.rivals(o.id, bot.id)) {
+        if (!bot.isWolf && this.wolfOf(o.id) && !o.crashed && !bot.immune) this.room!.hostTag(o.id, bot.id);
+        continue;
+      }
       // Wolf Tag: a bot runner decides its own catch, like a player
       if (kind === 'tag' && o.id === info.wolfId && !bot.immune && !o.immune && !o.crashed) {
         bot.catchMe(o.id);
@@ -961,7 +1006,11 @@ export class Multiplayer {
           this.g.audio.bump();
         } else if (!me) this.g.hud.toast(t('mp.tookOut', { a: this.name(e.by), b: this.name(id) }), 2600);
         break;
+      case 'swap':
+        this.onSwap(e.team, e.by, e.who);
+        break;
       case 'caught':
+        if (this.kind === 'teamtag') break;
         if (this.packSim && e.by === 'wolf') this.packSim.release(id);
         if (me) break;
         if (e.by === 'wolf') {
@@ -975,6 +1024,25 @@ export class Multiplayer {
         } else this.g.hud.toast(t('mp.wasCaught', { name: this.name(id) }), 2600);
         break;
     }
+  }
+
+  /** Team Wolf Tag: a tag landed, `team` are the wolves now */
+  private onSwap(team: 0 | 1, by: string, who: string) {
+    const room = this.room;
+    const info = this.info;
+    if (!room || !info) return;
+    for (const bot of this.bots.values()) bot.setWolf((room.player(bot.id)?.team ?? 0) === team);
+    this.boostsLeft = this.isWolf ? -1 : info.settings.boost;
+    this.syncLooks();
+    const teamName = (tm: number) => t('mp.team.' + (tm ? 'red' : 'blue'));
+    const mine = (room.mePlayer.team ?? 0) === team;
+    if (who === room.me) this.g.hud.center(t('mp.ttag.gotYou', { name: this.name(by) }), t('mp.ttag.nowWolves'), 2200);
+    else if (by === room.me) this.g.hud.center(t('mp.ttag.youTagged', { name: this.name(who) }), t('mp.ttag.runNow'), 2200);
+    else if (mine) this.g.hud.center(t('mp.ttag.teamTagged', { name: this.name(who) }), t('mp.ttag.nowWolves'), 2000);
+    else this.g.hud.center(t('mp.ttag.wolvesNow', { team: teamName(team) }), t('mp.ttag.runNow'), 2000);
+    if (mine) this.g.audio.howl();
+    else this.g.audio.whoosh();
+    this.panelKey = '';
   }
 
   emote(i: number) {
@@ -1055,7 +1123,7 @@ export class Multiplayer {
       this.panelAt = performance.now();
       this.updatePanel();
     }
-    if ((this.kind === 'park' || this.kind === 'pack') && g.state === 'skiing' && this.info) {
+    if ((this.kind === 'park' || isTimedTeamKind(this.kind)) && g.state === 'skiing' && this.info) {
       // on the clock: show the time left
       const secs = this.kind === 'park' ? PARK_SECONDS : packSeconds(this.info.settings);
       g.hud.setTimer(Math.max(0, secs - Math.max(0, this.raceTime())));
@@ -1105,8 +1173,9 @@ export class Multiplayer {
     const w = window.innerWidth, hh = window.innerHeight;
     const room = this.room!;
     const now = performance.now();
-    const wolfId = this.info?.wolfId ?? '';
+    const tt = this.kind === 'teamtag';
     for (const [id, tg] of this.tags) {
+      const wolf = this.wolfOf(id);
       const r = this.remotes.get(id);
       const p = room.player(id);
       if (!r || !r.snap || !p || r.out) {
@@ -1114,9 +1183,9 @@ export class Multiplayer {
         continue;
       }
       tg.el.classList.remove('hidden');
-      tg.el.style.setProperty('--jc', jacketCss(this.jacketOf(p), id === wolfId));
+      tg.el.style.setProperty('--jc', jacketCss(this.jacketOf(p), wolf && !tt));
       const lost = r.silence() > 3;
-      setText(tg.name, (id === wolfId ? '🐺 ' : '') + (p.bot ? BOT_DOT[p.bot] + ' ' : '') + p.name);
+      setText(tg.name, (wolf ? '🐺 ' : '') + (p.bot ? BOT_DOT[p.bot] + ' ' : '') + p.name);
       setText(tg.sub, lost ? `⚠ ${t('mp.connection')}` : this.tagSub(id, r));
       tg.el.classList.toggle('lost', lost);
       tg.bubble.classList.toggle('on', tg.bubbleUntil > now);
@@ -1193,6 +1262,11 @@ export class Multiplayer {
       if (kind === 'park') {
         key = -score;
         text = score.toLocaleString('en-US');
+      } else if (kind === 'teamtag') {
+        // most tags on top
+        const n = room.scores.get(id) ?? 0;
+        key = -n * 1e5 + (room.packCaught.get(id) ?? 0);
+        text = res?.status === 'dnf' ? 'DNF' : `🐾 ${n}`;
       } else if (kind === 'pack') {
         // fewest times caught on top
         const n = room.packCaught.get(id) ?? 0;
@@ -1211,7 +1285,8 @@ export class Multiplayer {
           return gp === null ? '' : gp > 0 ? `+${gp.toFixed(1)}` : `−${(-gp).toFixed(1)}`;
         })();
       }
-      rows.push({ id, name: (id === info.wolfId ? '🐺 ' : '') + (p.bot ? BOT_DOT[p.bot] + ' ' : '') + p.name, jc: jacketCss(this.jacketOf(p), id === info.wolfId), key, done: !!res, text, me });
+      const wolf = this.wolfOf(id);
+      rows.push({ id, name: (wolf ? '🐺 ' : '') + (p.bot ? BOT_DOT[p.bot] + ' ' : '') + p.name, jc: jacketCss(this.jacketOf(p), wolf && kind !== 'teamtag'), key, done: !!res, text, me });
     }
     rows.sort((a, b) => a.key - b.key);
     const myPos = rows.findIndex((r) => r.me) + 1;
@@ -1219,6 +1294,17 @@ export class Multiplayer {
     if (this.boostsLeft >= 0 && info.settings.boost !== -1 && !this.isWolf) extra.push(h('div', { class: 'mp-e' }, h('span', { class: 'kc' }, 'E'), ` × ${this.boostsLeft}`));
     if (this.g.body.draft > 0.25) extra.push(h('div', { class: 'mp-draft' }, `≋ ${t('mp.slipstream')}`));
     if (this.immune() && this.went && !this.done) extra.push(h('div', { class: 'mp-immune' }, `🛡 ${t('mp.protected')}`));
+    if (kind === 'teamtag') {
+      // who are the wolves now (they lose if the clock runs out on them)
+      for (const team of [0, 1] as const) {
+        const wolves = room.tagWolf === team;
+        extra.push(h('div', { class: `mp-teamline ${wolves ? 'wolves' : ''}` },
+          h('i', { style: { background: jacketCss(TEAM_JACKET[team]) } }),
+          h('b', null, t('mp.team.' + (team ? 'red' : 'blue'))),
+          h('span', { class: 'pts' }, wolves ? `🐺 ${t('mp.ttag.wolves')}` : `⛷ ${t('mp.ttag.running')}`)));
+      }
+      if (!room.tagOpen() && this.went && !this.done) extra.push(h('div', { class: 'mp-immune' }, `🛡 ${t('mp.ttag.grace')}`));
+    }
     if (kind === 'pack') {
       // the score: a point for every catch on the other team
       const lost = [0, 1].map((team) => info.order.filter((id) => (room.player(id)?.team ?? 0) === team)

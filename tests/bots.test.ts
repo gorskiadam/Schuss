@@ -109,4 +109,30 @@ describe('bots', () => {
     expect(caught.boss).toBeLessThan(8);
     for (const k of BOT_TIERS) expect(caught[k]).toBeLessThan(30);
   }, 120000);
+
+  it('Team Wolf Tag: a wolf bot hunts down a runner, and roles can swap', () => {
+    const r = world.routes.find((x) => x.def.id === 'olimpia')!;
+    const tm = r.def.timing!;
+    const startS = tm.start * r.length, finishS = tm.finish * r.length;
+    const timing = { startS, finishS, splits: [], gates: [] };
+    const mk = (id: string, tier: (typeof BOT_TIERS)[number], slot: number, wolf: boolean) => new BotDriver({ id, tier, kind: 'teamtag', route: r,
+      hf: world.hf, hash: null, slot, players: 2, startS, timing, boosts: 3, isWolf: wolf, seed: 9 + slot, packSeconds: 120 });
+    const a = mk('a', 'hard', 0, true), b = mk('b', 'normal', 1, false);
+    const view = (x: BotDriver) => ({ id: x.id, x: x.body.pos.x, z: x.body.pos.z, vx: x.body.vel.x, vz: x.body.vel.z, out: false });
+    let tags = 0, last = -10;
+    for (let t = 0; t < 121; t += BOT_STEP) {
+      const wolf = a.isWolf ? a : b, run = a.isWolf ? b : a;
+      wolf.step({ raceTime: t, others: [view(run)] });
+      run.step({ raceTime: t, others: [view(wolf)], wolf: view(wolf) });
+      const d = Math.hypot(wolf.body.pos.x - run.body.pos.x, wolf.body.pos.z - run.body.pos.z);
+      if (d < 1.6 && t - last > 3 && wolf.went && !run.immune) {
+        tags++;
+        last = t;
+        wolf.setWolf(false);
+        run.setWolf(true);
+      }
+    }
+    expect(tags).toBeGreaterThan(0);
+    expect(a.done && b.done).toBe(true);
+  }, 60000);
 });

@@ -127,7 +127,7 @@ export class BotDriver {
   readonly env: PhysicsEnv;
   readonly route: Route;
   readonly kind: MpKind;
-  readonly isWolf: boolean;
+  isWolf: boolean;
   /** route progress (m) and lateral offset */
   s = 0;
   d = 0;
@@ -154,6 +154,7 @@ export class BotDriver {
   private avoid = 0;
   private burstCool = 1;
   private boostsLeft: number;
+  private boostsAll: number;
   private stuck = 0;
   private crashHandled = false;
   private air: AirPlan | null = null;
@@ -180,6 +181,7 @@ export class BotDriver {
     this.isWolf = o.isWolf;
     this.rnd = mulberry32(o.seed);
     this.boostsLeft = o.isWolf ? -1 : o.boosts;
+    this.boostsAll = o.boosts;
     this.timer = o.timing ? new RunTimer(o.timing) : null;
     this.timing = o.timing;
     this.startS = o.startS;
@@ -235,6 +237,18 @@ export class BotDriver {
 
   get out() {
     return this.caught;
+  }
+
+  /** Team Wolf Tag: roles change with every tag (wolves get unlimited E bursts) */
+  setWolf(v: boolean) {
+    if (v === this.isWolf) return;
+    this.isWolf = v;
+    this.boostsLeft = v ? -1 : this.boostsAll;
+  }
+
+  /** chasing someone (Wolf Tag wolf, or a Team Wolf Tag wolf) */
+  private get hunting() {
+    return this.isWolf && (this.kind === 'tag' || this.kind === 'teamtag');
   }
 
   /** metres skied down the run (Wolf Pack: all laps) */
@@ -324,7 +338,7 @@ export class BotDriver {
     this.avoid *= 0.93;
     let tx: number, tz: number;
     let chasing = false;
-    if (this.isWolf && this.kind === 'tag') {
+    if (this.hunting) {
       // hunt the nearest runner that's still in
       let best: BotOthers | null = null;
       let bd = 140;
@@ -406,7 +420,7 @@ export class BotDriver {
     this.burstCool -= 1 / 30;
     if (this.burstCool > 0) return;
     const sp = Math.hypot(b.vel.x, b.vel.z);
-    const vmax = this.isWolf && this.kind === 'tag' ? this.skill.cap : this.safeSpeed(sp);
+    const vmax = this.hunting ? this.skill.cap : this.safeSpeed(sp);
     // a limited supply is saved for the straights where it pays most
     const need = this.boostsLeft > 0 ? 8 : 3;
     if (sp > vmax - need || Math.abs(this.input.steer) > 0.35) return;
@@ -569,7 +583,7 @@ export class BotDriver {
       for (const ev of tm.update(prevS, this.s, prevD, this.d, this.clock - dt, this.clock)) {
         if (ev.type === 'split') this.events.push({ e: 'split', i: ev.index, time: ev.time });
         else if (ev.type === 'finish') {
-          if (this.kind === 'pack' && this.timing) {
+          if ((this.kind === 'pack' || this.kind === 'teamtag') && this.timing) {
             // Wolf Pack runs on the clock: back to the top for another lap
             this.laps += Math.max(0, this.s - this.startS);
             this.placeAt(this.startS + 2, 8);
@@ -582,7 +596,7 @@ export class BotDriver {
         }
       }
     }
-    if (this.kind === 'pack' && ctx.raceTime >= this.packSeconds && !this.done) {
+    if ((this.kind === 'pack' || this.kind === 'teamtag') && ctx.raceTime >= this.packSeconds && !this.done) {
       this.finish({ status: 'ok', time: this.packSeconds, raw: this.packSeconds, penalty: 0, score: 0 });
     }
     // park: back to the top at the bottom, and the clock

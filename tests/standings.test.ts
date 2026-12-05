@@ -81,6 +81,31 @@ describe('teams (Wolf Pack)', () => {
   });
 });
 
+describe('teams (Team Wolf Tag)', () => {
+  const tt = (): StartInfo => ({
+    round: 1, at: 0, wolfId: '', wolfTeam: 0, order: ['a', 'b', 'c', 'd'], settings: { ...DEFAULT_ROOM_SETTINGS('cortina'), kind: 'teamtag' },
+  });
+  const teamOf = new Map<string, 0 | 1>([['a', 0], ['b', 0], ['c', 1], ['d', 1]]);
+  const ids = ['a', 'b', 'c', 'd'];
+  const ok = () => ({ ...res('ok', 120), dist: 3000 });
+
+  it('the team that are the wolves when time runs out loses, however many tags', () => {
+    const r = new Map(ids.map((id) => [id, ok()]));
+    const tags = new Map([['a', 4], ['b', 2], ['c', 1]]);
+    const tagged = new Map([['c', 3], ['d', 3], ['a', 1]]);
+    const st = computeStandings(tt(), ids, r, tags, teamOf, tagged);
+    expect(st.map((s) => s.id)).toEqual(['a', 'b', 'c', 'd']);
+    // blue made 6 tags but were the wolves at the end
+    const tm = computeTeams(st, 0);
+    expect(tm[0].team).toBe(1);
+    expect(tm[0].place).toBe(1);
+    expect(tm[1].place).toBe(2);
+    expect(tm[1].wolf).toBe(true);
+    expect(tm[1].points).toBe(6);
+    expect(computeTeams(st, 1)[0].team).toBe(0);
+  });
+});
+
 describe('start grid', () => {
   it('rows of four, centred, the second row 6 m back', () => {
     expect(gridSlot(0, 2).lateral).toBeCloseTo(-1.8);

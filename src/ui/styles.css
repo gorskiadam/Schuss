@@ -468,6 +468,7 @@ input[type='text'] { background: rgba(255, 255, 255, 0.06); border: 1px solid va
 .mp-teamline i { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
 .mp-teamline span { color: var(--muted); }
 .mp-teamline span.pts { margin-left: auto; color: var(--ink, #fff); font-weight: 800; font-size: 14px; }
+.mp-teamline.wolves b, .mp-teamline.wolves span.pts { color: #ff6b5b; }
 .mp-teams-res { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 4px 0 14px; }
 .mp-team-res { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 10px 14px; border-radius: 12px; background: rgba(255, 255, 255, 0.06); border: 1px solid var(--line-2); }
 .mp-team-res.win { border-color: #f2c230; background: rgba(242, 194, 48, 0.12); }
