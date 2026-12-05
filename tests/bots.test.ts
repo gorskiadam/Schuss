@@ -136,3 +136,39 @@ describe('bots', () => {
     expect(a.done && b.done).toBe(true);
   }, 60000);
 });
+
+describe('bots in the Snow Park and on the lift', () => {
+  function park(tier: (typeof BOT_TIERS)[number], liftPath?: (f: number, o: { x: number; y: number; z: number }) => number) {
+    const r = world.routes.find((x) => x.def.id === 'park')!;
+    const b = new BotDriver({ id: 'b', tier, kind: 'park', route: r, hf: world.hf, hash: null, slot: 0, players: 1, startS: 8, timing: null,
+      boosts: 0, isWolf: false, seed: 5, liftPath, liftSeconds: 10 });
+    let t = 0, rode = 0;
+    while (!b.done && t < 200) {
+      b.step({ raceTime: t, others: [] });
+      if (b.riding) rode += BOT_STEP;
+      t += BOT_STEP;
+    }
+    return { score: b.score, rode, b };
+  }
+
+  it('the better the bot, the bigger the tricks: the boss scores far more than easy', () => {
+    const s = BOT_TIERS.map((tier) => park(tier).score);
+    expect(s[3]).toBeGreaterThan(s[0] * 3);
+    expect(s[3]).toBeGreaterThan(s[1]);
+    expect(s[2]).toBeGreaterThan(s[0]);
+  }, 60000);
+
+  it('at the bottom of the park a bot rides the lift back up (seated, off the snow)', () => {
+    const r = world.routes.find((x) => x.def.id === 'park')!;
+    const top = r.pointAt(8), bottom = r.pointAt(r.length - 22);
+    const path = (f: number, o: { x: number; y: number; z: number }) => {
+      o.x = bottom.x + (top.x - bottom.x) * f;
+      o.z = bottom.z + (top.z - bottom.z) * f;
+      o.y = world.hf.height(o.x, o.z) + 9;
+      return 0;
+    };
+    const { rode } = park('boss', path);
+    expect(rode).toBeGreaterThan(0);
+    expect(rode).toBeLessThanOrEqual(10.01);
+  }, 60000);
+});

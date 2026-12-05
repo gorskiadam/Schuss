@@ -239,3 +239,36 @@ describe('arrow-combo flips', () => {
     expect(b.startFlip(-1, env)).toBe(false);
   });
 });
+
+describe('super jump and air drift', () => {
+  const idle = { steer: 0, push: false, brake: false, tuck: false, jumpHeld: false };
+  function ride(speed: number) {
+    const env = plane(15);
+    const b = new SkierBody();
+    b.place(0, 0, 0, env, speed);
+    for (let i = 0; i < 60; i++) b.step(1 / 120, idle, env);
+    return { b, env };
+  }
+  it('triple-space launches much higher than a normal jump, and faster', () => {
+    const { b, env } = ride(12);
+    const sp0 = Math.hypot(b.vel.x, b.vel.z);
+    expect(b.superJump(env)).toBe(true);
+    expect(b.grounded).toBe(false);
+    expect(Math.hypot(b.vel.x, b.vel.z)).toBeGreaterThan(sp0 + 3);
+    let maxH = 0;
+    for (let i = 0; i < 600 && !b.grounded; i++) {
+      b.step(1 / 120, idle, env);
+      maxH = Math.max(maxH, b.pos.y - env.height(b.pos.x, b.pos.z));
+    }
+    expect(maxH).toBeGreaterThan(6);
+  });
+  it('← / → move you sideways in the air without adding speed', () => {
+    const { b, env } = ride(12);
+    b.superJump(env);
+    const x0 = b.pos.x;
+    const sp0 = Math.hypot(b.vel.x, b.vel.y, b.vel.z);
+    for (let i = 0; i < 90; i++) b.step(1 / 120, { ...idle, airX: 1 }, env);
+    expect(Math.abs(b.pos.x - x0)).toBeGreaterThan(1.5);
+    expect(Math.hypot(b.vel.x, b.vel.z)).toBeLessThan(sp0 + 0.5);
+  });
+});
