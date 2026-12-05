@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import type { Heightfield } from './heightfield';
 import { SURF_ROCK } from './heightfield';
 import { LIFTS, LANDMARKS, RESORT } from '../data/course';
+import { villageLayout } from './village';
 import { Simplex2, mulberry32, smoothstep } from '../core/noise';
 import type { WorldData } from './terrainGen';
 
@@ -162,6 +163,7 @@ export class Forest {
       avoid.push({ x: l.top[0], z: l.top[1], r: 40 });
     }
     for (const lm of LANDMARKS) avoid.push({ x: lm.pos[0], z: lm.pos[1], r: 45 });
+    for (const h of villageLayout(world)) avoid.push({ x: h.x, z: h.z, r: Math.max(h.w, h.d) * 0.6 + 7 });
 
     for (let z = hf.z0 + 20; z < hf.z1 - 20; z += spacing) {
       for (let x = hf.x0 + 20; x < hf.x1 - 20; x += spacing) {

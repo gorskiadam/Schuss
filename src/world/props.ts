@@ -4,6 +4,7 @@ import type { WorldData } from './terrainGen';
 import type { Route } from './routes';
 import type { Obstacle } from './trees';
 import { LANDMARKS, RESORT } from '../data/course';
+import { buildVillage } from './village';
 
 function canvasTex(w: number, h: number, draw: (c: CanvasRenderingContext2D) => void) {
   const cv = document.createElement('canvas');
@@ -58,6 +59,10 @@ export class Props {
       }
       this.group.add(b);
     }
+    // the village at the bottom of the runs
+    const v = buildVillage(world, this.obstacles);
+    this.group.add(v.group);
+    this.windowMats.push(v.windows);
   }
 
   private buildNets(world: WorldData, r: Route) {

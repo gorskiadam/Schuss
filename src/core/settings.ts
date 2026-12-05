@@ -23,6 +23,8 @@ export interface Settings {
   weather: 'bluebird' | 'snow' | 'fog' | 'random';
   resort: string;
   build: 'slim' | 'classic' | 'big';
+  /** skis or a snowboard */
+  gear: 'ski' | 'board';
   /** jacket colour index (multiplayer look, used everywhere) */
   jacket: number;
 }
@@ -47,6 +49,7 @@ export const DEFAULT_SETTINGS: Settings = {
   weather: 'bluebird',
   resort: 'cortina',
   build: 'classic',
+  gear: 'ski',
   jacket: 0,
 };
 

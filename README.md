@@ -50,7 +50,7 @@ Pick the resort on the title screen (the mountain is rebuilt when you switch):
 | 🇮🇹 Madonna di Campiglio | Canalone Miramonti | Spinale Direttissima | Pradalago |
 | 🇫🇷 Val d'Isère | Face de Bellevarde | Bellevarde Rouge | Solaise Bleue |
 
-Every resort also has a Snow Park and the two-chairlift loop. Layouts are stylized; each has its own altitude, steepness, treeline, rock colour and skyline. Best times, ghosts and daily boards are saved per resort.
+Every resort also has a Snow Park and the two-chairlift loop. Layouts are stylized; each has its own altitude, steepness, treeline, rock colour and skyline, and its own **village at the bottom**: the race run ends between the houses, with the church right by the finish. The Austrian resorts are Tyrolean (white plaster, timber balconies, wide roofs; Salzburg's church has an onion dome), Cortina and Madonna are Dolomite towns (pastel plaster, stone; Cortina has its tall campanile), and Val d'Isère is Savoyard stone and larch. They are impressions of the real places, not exact maps. Best times, ghosts and daily boards are saved per resort.
 
 ## Game modes
 
@@ -61,7 +61,7 @@ Every resort also has a Snow Park and the two-chairlift loop. Layouts are styliz
 - **Snow Park**: a line of kickers with a speed check. Spin, flip and grab, land clean, and stack up points (best score saved per resort).
 - **Free riding everywhere**: in any mode you can mega-jump the safety nets and ski the forest (trees, rocks, lift towers and buildings are solid). Watch for the white fox (friendly) and the white wolf: sometimes it just says hello, usually it chases you. The only escape is back onto the piste, which on the Olimpia means jumping the net again.
 - **Jump judge**: every real jump gets 1–3 stars for air, height, tricks and landing; a wipeout gets a single red star.
-- **Skier**: choose Slim racer, Classic or Big puffy coat on the title screen.
+- **Skier**: choose Slim racer, Classic or Big puffy coat, and **⛷ Ski or 🏂 Snowboard**, on the title screen (and in the online lobby).
 - **Photo Mode**: free camera, depth of field, time-of-day and weather controls, PNG export.
 - **Race a Friend (online, up to 8 players, with bots)**: see below.
 
@@ -69,23 +69,24 @@ Every resort also has a Snow Park and the two-chairlift loop. Layouts are styliz
 
 **Race a Friend** on the title screen. One player types a name and clicks **Create room**, which gives a 4-letter code and a **Copy invite link** button. The others open the link, or enter the code and click **Join**.
 
-- **Lobby**: the host picks the mode, resort, run, weather, time of day, contact on/off, E bursts (∞ / 3 / 5 / 10 / off), your own best-time ghost, and single race or best of 3 / 5. Everyone picks their own skier and jacket colour. The round starts with a 3-2-1 once everyone presses **Ready**. When the host switches resort, every player's game reloads into it and rejoins the room by itself.
+- **Lobby**: the host picks the mode, resort, run, weather, time of day, contact on/off, E bursts (∞ / 3 / 5 / 10 / off), **super jumps** (∞ / 10 / 5 / off per round), whether **respawn (`R` / `Shift`+`R`)** is allowed, your own best-time ghost, and single race or best of 3 / 5. Everyone picks their own skier, ski or snowboard, and jacket colour. The round starts with a 3-2-1 once everyone presses **Ready**. When the host switches resort, every player's game reloads into it and rejoins the room by itself.
 - **Up to 8 players** in every mode. Free slots show four bot buttons; the host clicks one and a bot takes the seat:
   - 🟢 **Easy**: takes it easy, brakes into turns, wanders.
   - 🟡 **Normal**: skis like a regular player.
   - 🔴 **Hard**: fast and clean, but beatable.
   - ⚫ **Boss**: normal-sized skier, almost perfect lines, tucks, E bursts and tricks. Beatable by a pro.
 
-  Bots use the same physics as players. They race, do tricks in the park and play wolf tag (as runner or wolf). They are simulated on the host's computer. If a human joins a full room, a bot gives up its seat. The host can remove any player or bot with **✕**; a removed player can't rejoin that room.
+  Bots use the same physics as players. They race, play wolf tag (as runner or wolf) and ride the chairlift with you. In the Snow Park the better bots carry more speed and go bigger: Easy does 180s and grabs, Normal 360s, Hard flips and 540s, the Boss flips with 720s and grabs on almost every kicker. Some bots ride snowboards. They are simulated on the host's computer. If a human joins a full room, a bot gives up its seat. The host can remove any player or bot with **✕**; a removed player can't rejoin that room.
 - **Tabs**: **Free for all** (everyone for themselves, up to 8) or **Teams** (Blue vs Red, up to 4 per side: 4v4, 2v2, 2 players vs 2 bots, and so on). The host moves players between teams with **⇄**. Team members wear the team colour.
 - **Free-for-all modes**: **Race** (same start line, same gates, missed gates cost 5 s, first to the finish wins), **Snow Park battle** (90 s, most trick points wins), **Wolf tag** (one player is the white wolf, starts 1.5 s late and has to touch the others before they reach the finish; the role rotates every round).
-- **Team mode: Wolf Pack**. A timed round (host picks 2 / 3 / 5 min) on a run full of roaming wolves (host picks 30 / 50 / 80 / 120; 50 by default), the same wolves you meet in the woods. They wander up and down the piste edges and into the trees, sit down now and then, and charge anyone who skis close (a short crouch first, so you see it coming). There is no finish line: at the bottom you go straight back to the top. **Jump over a wolf** and it misses. If a wolf gets you (or you ski right into one), you go down and **the other team gets a point**, then you get up and carry on (a few seconds of protection). The team with more points when the time runs out wins; equal points is a draw.
-- **Team mode: Team Wolf Tag**. Two teams, on the clock (2 / 3 / 5 min; 2 by default). One team starts as the wolves (the teams take turns round by round) and wear the wolf suit. Touch anyone on the other team and their whole team become the wolves; nobody can tag for 3 s after a tag, so there are no instant tag-backs. Wolves get unlimited E bursts, and at the bottom everybody goes back to the top. **The team that are the wolves when time runs out loses.** The panel shows who the wolves are; the results show tags made and times tagged.
+- **Team mode: Wolf Pack**. A timed round (host picks 2 / 3 / 5 min) on a run full of roaming wolves (host picks 30 / 50 / 80 / 120; 50 by default), the same wolves you meet in the woods. They wander up and down the piste edges and into the trees, sit down now and then, and charge anyone who skis close (a short crouch first, so you see it coming). There is no finish line: at the bottom you **ride the chairlift** back to the top. **Jump over a wolf** and it misses. If a wolf gets you (or you ski right into one), you go down and **the other team gets a point**, then you get up and carry on (a few seconds of protection). The team with more points when the time runs out wins; equal points is a draw.
+- **Team mode: Team Wolf Tag**. Two teams, on the clock (2 / 3 / 5 min; 2 by default). One team starts as the wolves (the teams take turns round by round) and wear the wolf suit. Touch anyone on the other team and their whole team become the wolves; nobody can tag for 3 s after a tag, so there are no instant tag-backs. Wolves get unlimited E bursts, and at the bottom everybody rides the chairlift back up. **The team that are the wolves when time runs out loses.** The panel shows who the wolves are; the results show tags made and times tagged.
+- **Chairlift laps**: in the timed modes (Snow Park battle, Wolf Pack, Team Wolf Tag) the bottom of the run is the bottom station: you glide in, sit down and ride up with everyone else (and change chairs at the mid-station if the run starts higher up). Online the lifts are sped up so a ride takes about 26 s; **double-tap `D`** (or `F`) for 2×. You can't be caught or tagged on the chair, and the round clock keeps running. Other players and bots are shown in their chairs.
 - **In the race**: opponents' skiers move smoothly (prediction plus error smoothing, not frame-by-frame snapping) and show every flip, grab, tuck and wipeout. Name tags show the live time gap; off-screen players get an edge arrow. A panel shows your position, the standings, E bursts left and slipstream. Splits compare you with your opponents.
 - **Contact**: a light side bump shoves you apart. Getting hit much faster, or someone landing on you from a jump, wipes you out. Each player's own computer decides their own wipeout, so it's fair despite lag. You can't be hit for 3 s after a respawn or getting up. Tucking right behind someone puts you in their **slipstream** (up to 40% less air drag).
 - **Everything else still works**: backflips and front flips, spins, grabs, mega jumps over the nets, forest shortcuts, the wolf in the woods, E speed bursts.
 - **After the finish** the camera follows whoever is still racing. Others get 45 s after the first finisher. The results card shows times, gaps, medals, top speed and best jump (and team points in team modes), plus **Rematch** (starts when everyone presses it) and **Back to lobby** (host).
-- `1`–`4` send emotes (GG, 😂, Catch me!, 👋). Pausing doesn't stop an online race. Map and photo mode are off during one.
+- `1`–`8` send emotes: 😂, 😭, GG, Catch me!, 😍 *I love you (because I just overtook you)*, 🐢 Too slow!, 🔥 On fire!, 👋 Bye!. **`M`** pings your position: your teammates (everyone, in free-for-all) see a glowing trail of arrows on the snow leading to you for 15 s. Pausing doesn't stop an online race. Map and photo mode are off during one.
 
 How it connects: peer-to-peer WebRTC data channels via [PeerJS](https://peerjs.com). The free public PeerJS server only introduces the players, then the host's browser relays positions (30 per second) to everyone. No game server and nothing to deploy. Home networks usually work. Some school, office or mobile (hotspot / carrier) networks block peer-to-peer WebRTC; if a friend can't connect, try a different network.
 
@@ -104,7 +105,9 @@ A frosted-glass **Shortcut Board** in the bottom-left always lists the keys for 
 | `S` / `↓` | Brake: snowplow when slow, hockey stop at speed. In the air: lean back |
 | `Shift` (hold) | Tuck: less drag, higher speed, wider turns, less grip |
 | `Space` | Tap to hop. Hold for about 2 s (watch the JUMP bar) for a mega jump that clears the safety nets into the forest |
-| `↓` then `↑` (in the air) | **Backflip**. `↑` then `↓` = front flip. Works on any jump; a balance bar appears, keep the dot in the green with `W` (lean forward) / `S` (lean back) or you wipe out on landing. Bigger jumps give more time. Gamepad: flick the right stick down-up / up-down |
+| `↓` then `↑` (in the air) | **Backflip**. `↑` then `↓` = front flip. Works on any jump; a balance bar appears, keep the dot in the green with `↑` (lean forward) / `↓` (lean back) or you wipe out on landing. Bigger jumps give more time. `A`/`D` add a 180 or 360 on top, no balancing needed for that. Gamepad: flick the right stick down-up / up-down |
+| `Space` ×3 (fast) | **Super jump**: a huge, fast launch (online the host sets how many per round) |
+| `←` / `→` (in the air) | Drift sideways in flight, round the trees (any jump, flips and super jumps too) |
 | In the air | `A`/`D` spin, `W`/`S` front/back flip, `Shift` grab. Always on in the Snow Park, and on any charged mega jump |
 | `E` (tap) | Speed burst: each tap gives a quick push (about +20 km/h). Tap as often as you like, taps stack. Works in every mode, up to 180 km/h |
 | `W` in the air | Lean forward (avoid landing in the back seat) |
@@ -116,14 +119,15 @@ A frosted-glass **Shortcut Board** in the bottom-left always lists the keys for 
 | `Esc` / `P` | Pause |
 | `N` | Music on / off |
 | `F3` | Debug overlay (fps, speed, slope, edge angle, surface, grip) |
-| `1` `2` `3` `4` | Emotes in an online race |
+| `1` … `8` | Emotes in an online race |
+| `M` (online) | Ping: a trail on the snow leads your team to you |
 | `H` | Hide / show the Shortcut Board |
 
 ### On the lift
 
 | Key | Action |
 | --- | --- |
-| `F` | Lift speed 1× → 2× → 4× → 8× |
+| `F` | Lift speed 1× → 2× → 4× → 8× (online: `D` `D` or `F` toggles 1× / 2×) |
 | `Tab` | Skip the lift (the day clock advances by the remaining ride time) |
 | `Enter` | Get off at the Duca d'Aosta mid-station (on the Rumerlo chair) |
 | `C` | Lift cameras: in the chair, valley view, side view |

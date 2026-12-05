@@ -3,11 +3,12 @@
 import * as THREE from 'three';
 import type { Game } from '../core/game';
 import {
-  Room, newCode, myId, savedSession, clearSession, PARK_SECONDS, WOLF_DELAY, FINISH_GRACE, TEAM_JACKET, isTeamKind, isTimedTeamKind, packSeconds,
+  Room, newCode, myId, savedSession, clearSession, PARK_SECONDS, WOLF_DELAY, FINISH_GRACE, TEAM_JACKET, isTeamKind, isTimedTeamKind, packSeconds, MP_LIFT_SECONDS,
   type StartInfo, type Standing, type MpEvent, type Profile, type PlayerResult, type RoomSettings, type Player, type TeamResult,
 } from './room';
 import { RemoteSkier, packSnap, FLAG, jacketCss } from './remote';
 import { BotDriver, BOT_STEP, type BotContext, type BotOthers } from './bots';
+import { PingTrail, PING_SECONDS } from './ping';
 import { PackSim, PackView, wolfSpots, makeWolves, decodePack, coastPack, catchCheck, PACK, type Wolf, type PackSkier } from './pack';
 import type { SkierBody } from '../skier/physics';
 import { EntryView, LobbyView, ResultsView } from '../ui/lobby';
@@ -21,7 +22,10 @@ import type { CrashReason } from '../skier/physics';
 const SNAP_HZ = 30;
 /** bodies are drawn 1.3x; contact radius between two skiers (m) */
 const CONTACT_R = 1.3;
-export const EMOTES = ['GG', '😂', 'mp.emote.catch', '👋'];
+/** keys 1–8 */
+export const EMOTES = ['😂', '😭', 'GG', 'mp.emote.catch', 'mp.emote.love', 'mp.emote.slow', 'mp.emote.fire', 'mp.emote.bye'];
+/** bots' "good game" */
+const EMOTE_GG = 2;
 
 interface Hist {
   t: number;
@@ -140,6 +144,9 @@ export class Multiplayer {
   private wolves: Wolf[] = [];
   private packSentAt = 0;
   private dodgeCool = 0;
+  /** "find me" trails we're following, by player */
+  private pings = new Map<string, PingTrail>();
+  private pingCool = 0;
   /** Wolf Pack: metres skied in laps already done */
   private packLaps = 0;
   teams: TeamResult[] = [];
@@ -156,8 +163,10 @@ export class Multiplayer {
       if (e.repeat || !this.room || !this.info) return;
       const tg = e.target as HTMLElement | null;
       if (tg && (tg.tagName === 'INPUT' || tg.tagName === 'TEXTAREA')) return;
-      const i = ['Digit1', 'Digit2', 'Digit3', 'Digit4'].indexOf(e.code);
-      if (i >= 0 && (this.g.state === 'skiing' || this.g.state === 'results')) this.emote(i);
+      const i = ['Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5', 'Digit6', 'Digit7', 'Digit8'].indexOf(e.code);
+      if (i >= 0 && (this.g.state === 'skiing' || this.g.state === 'results' || this.g.state === 'lift')) this.emote(i);
+      // M online: show the others where we are
+      if (this.g.input.bindings.map.includes(e.code) && this.g.mode === 'mp' && (this.g.state === 'skiing' || this.g.state === 'lift')) this.ping();
     });
   }
 
@@ -196,7 +205,7 @@ export class Multiplayer {
   // ================================================================== entry / lobby
   private profile(): Profile {
     const s = this.g.settings;
-    return { id: myId(), name: (s.playerName || '').trim() || t('mp.player'), build: s.build ?? 'classic', jacket: s.jacket ?? 0, resort: RESORT.id };
+    return { id: myId(), name: (s.playerName || '').trim() || t('mp.player'), build: s.build ?? 'classic', gear: s.gear ?? 'ski', jacket: s.jacket ?? 0, resort: RESORT.id };
   }
 
   /** title screen button / ?room= link */
@@ -277,6 +286,10 @@ export class Multiplayer {
         }
         if (p.jacket !== undefined) {
           s.jacket = p.jacket;
+          this.g.setBuild(s.build);
+        }
+        if (p.gear) {
+          s.gear = p.gear;
           this.g.setBuild(s.build);
         }
         saveSettings(s);
@@ -410,7 +423,7 @@ export class Multiplayer {
     for (const p of room.state.players) {
       if (p.id === room.me) continue;
       const r = this.remotes.get(p.id);
-      if (r) r.setLook(p.build, this.jacketOf(p), this.wolfOf(p.id));
+      if (r) r.setLook(p.build, this.jacketOf(p), this.wolfOf(p.id), p.gear ?? 'ski');
     }
     if (this.info) this.g.setBuild(this.g.settings.build, this.isWolf, isTeamKind(this.kind) ? this.jacketOf(room.mePlayer) : undefined);
     else this.g.setBuild(this.g.settings.build);
@@ -423,6 +436,7 @@ export class Multiplayer {
     this.info = s;
     this.screen = 'none';
     this.boostsLeft = s.settings.boost;
+    this.superLeft = s.settings.superJumps ?? -1;
     if (this.isWolf) this.boostsLeft = -1;
     this.immuneUntil = 0;
     // a skier for everyone else
@@ -432,10 +446,10 @@ export class Multiplayer {
       if (!p) continue;
       let r = this.remotes.get(id);
       if (!r) {
-        r = new RemoteSkier(id, this.g.scene, p.build, this.jacketOf(p), this.wolfOf(id), 1.3);
+        r = new RemoteSkier(id, this.g.scene, p.build, this.jacketOf(p), this.wolfOf(id), 1.3, p.gear ?? 'ski');
         this.remotes.set(id, r);
       }
-      r.setLook(p.build, this.jacketOf(p), this.wolfOf(id));
+      r.setLook(p.build, this.jacketOf(p), this.wolfOf(id), p.gear ?? 'ski');
       this.hist.set(id, []);
       this.ensureTag(id);
     }
@@ -445,6 +459,21 @@ export class Multiplayer {
     const course = this.g.mpCourse(s.settings);
     // the host drives the bots
     if (room.isHost) {
+      // laps (park, Wolf Pack, Team Wolf Tag): bots ride the chairlift back up like everyone else
+      const laps = s.settings.kind === 'park' || isTimedTeamKind(s.settings.kind);
+      const seatPath = laps
+        ? this.g.mpLiftPath(s.settings.kind === 'park', course.route, course.startS, course.timing ? course.timing.finishS : course.route.length - 22)
+        : null;
+      const seatV = new THREE.Vector3();
+      const liftPath = seatPath
+        ? (f: number, out: { x: number; y: number; z: number }) => {
+          const yaw = seatPath(f, seatV);
+          out.x = seatV.x;
+          out.y = seatV.y;
+          out.z = seatV.z;
+          return yaw;
+        }
+        : null;
       s.order.forEach((id, i) => {
         const p = room.player(id);
         if (!p?.bot) return;
@@ -452,6 +481,7 @@ export class Multiplayer {
           id, tier: p.bot, kind: s.settings.kind, route: course.route, hf: this.g.world.hf, hash: this.g.forest.hash,
           slot: i, players: s.order.length, startS: course.startS, timing: course.timing, boosts: s.settings.boost,
           isWolf: this.wolfOf(id), seed: hashStr(id) + s.round * 7919, packSeconds: packSeconds(s.settings),
+          liftPath, liftSeconds: MP_LIFT_SECONDS,
         }));
       });
     }
@@ -517,6 +547,8 @@ export class Multiplayer {
     this.wolves = [];
     this.packLaps = 0;
     this.teams = [];
+    for (const tr of this.pings.values()) tr.dispose();
+    this.pings.clear();
   }
 
   /** seconds until this player's GO (wolf starts later) */
@@ -557,13 +589,14 @@ export class Multiplayer {
     const room = this.room;
     if (!room) return;
     const g = this.g;
-    const live = !!this.info && g.mode === 'mp' && (g.state === 'skiing' || g.state === 'results');
+    const live = !!this.info && g.mode === 'mp' && (g.state === 'skiing' || g.state === 'results' || g.riding);
     const hostNow = room.now();
     for (const [id, r] of this.remotes) {
       r.update(dt, hostNow, g.world.hf, live && this.info!.order.includes(id));
     }
     if (!live) return;
     if (room.isHost && (this.bots.size || this.packSim)) this.runBots(dt, hostNow);
+    if (this.pings.size) this.updatePings();
     if (this.wolves.length) {
       if (!room.isHost) coastPack(this.wolves, dt, Math.max(0, this.raceTime()));
       this.packView?.update(dt, this.wolves, g.rig.camera.position);
@@ -651,6 +684,7 @@ export class Multiplayer {
     if (b.boosting) flags |= FLAG.boosting;
     if (this.caught) flags |= FLAG.caught;
     if (b.tuckAmt > 0.6) flags |= FLAG.tuck;
+    if (g.riding) flags = (flags & ~FLAG.grounded) | FLAG.lift | (this.finished ? FLAG.finished : 0);
     const yaw = b.crashed ? b.crashYaw : b.yaw;
     return packSnap(hostNow, b.pos, b.vel, yaw, g.pose, flags, this.progress(), g.parkScore, b.speed);
   }
@@ -757,7 +791,7 @@ export class Multiplayer {
     const hf = this.g.world.hf;
     const b = this.g.body;
     const list = [{
-      id: room.me, x: b.pos.x, y: b.pos.y, z: b.pos.z, vx: b.vel.x, vy: b.vel.y, vz: b.vel.z, out: this.done,
+      id: room.me, x: b.pos.x, y: b.pos.y, z: b.pos.z, vx: b.vel.x, vy: b.vel.y, vz: b.vel.z, out: this.done || this.g.riding,
       immune: this.immune(), crashed: b.crashed, h: b.pos.y - hf.height(b.pos.x, b.pos.z), bot: false,
     }];
     for (const [id, r] of this.remotes) {
@@ -771,7 +805,7 @@ export class Multiplayer {
     for (const [id, bot] of this.bots) {
       const bb = bot.body;
       list.push({
-        id, x: bb.pos.x, y: bb.pos.y, z: bb.pos.z, vx: bb.vel.x, vy: bb.vel.y, vz: bb.vel.z, out: bot.done,
+        id, x: bb.pos.x, y: bb.pos.y, z: bb.pos.z, vx: bb.vel.x, vy: bb.vel.y, vz: bb.vel.z, out: bot.done || bot.riding,
         immune: bot.immune, crashed: bb.crashed, h: bot.height(), bot: true,
       });
     }
@@ -833,7 +867,7 @@ export class Multiplayer {
         room.sendEventAs(id, e);
         // a good sport now and then
         if (e.e === 'finish' && e.r.status === 'ok' && Math.random() < 0.3) {
-          window.setTimeout(() => this.room?.sendEventAs(id, { e: 'emote', i: 0 }), 1200 + Math.random() * 1500);
+          window.setTimeout(() => this.room?.sendEventAs(id, { e: 'emote', i: EMOTE_GG }), 1200 + Math.random() * 1500);
         }
       }
       bot.events.length = 0;
@@ -911,6 +945,26 @@ export class Multiplayer {
     return this.boostsLeft !== 0;
   }
 
+  /** triple-tap Space super jumps left this round (-1 = no limit) */
+  private superLeft = -1;
+
+  respawnAllowed(): boolean {
+    return !this.info || this.info.settings.respawn !== false;
+  }
+
+  canSuperJump(): boolean {
+    if (!this.racing) return true;
+    if (this.done) return false;
+    return this.superLeft !== 0;
+  }
+
+  usedSuperJump() {
+    if (this.racing && this.superLeft > 0) {
+      this.superLeft--;
+      this.g.hud.toast(t('hud.superLeft', { n: this.superLeft }), 1200);
+    }
+  }
+
   usedBurst() {
     if (this.racing && this.boostsLeft > 0) this.boostsLeft--;
   }
@@ -980,6 +1034,9 @@ export class Multiplayer {
     if (!room) return;
     const me = id === room.me;
     switch (e.e) {
+      case 'ping':
+        this.onPing(id);
+        break;
       case 'emote': {
         const tg = me ? this.selfBubble : this.tags.get(id);
         if (tg) {
@@ -1043,6 +1100,53 @@ export class Multiplayer {
     if (mine) this.g.audio.howl();
     else this.g.audio.whoosh();
     this.panelKey = '';
+  }
+
+  /** M: a trail on the snow leads the others to us (teammates only in team modes) */
+  ping() {
+    if (!this.room || !this.info) return;
+    if (performance.now() < this.pingCool) {
+      this.g.hud.toast(t('mp.ping.wait'), 1200);
+      return;
+    }
+    this.pingCool = performance.now() + 5000;
+    this.room.sendEvent({ e: 'ping' });
+  }
+
+  private onPing(id: string) {
+    const room = this.room;
+    if (!room || !this.info) return;
+    if (id === room.me) {
+      this.g.hud.toast(t(isTeamKind(this.kind) ? 'mp.ping.sentTeam' : 'mp.ping.sent'), 2200);
+      return;
+    }
+    // in team modes only your own team follows you
+    if (isTeamKind(this.kind) && this.rivals(id, room.me)) return;
+    const p = room.player(id);
+    if (!p) return;
+    let tr = this.pings.get(id);
+    if (!tr) {
+      tr = new PingTrail(jacketCss(this.jacketOf(p)));
+      this.pings.set(id, tr);
+      this.g.scene.add(tr.mesh);
+    }
+    tr.until = performance.now() + PING_SECONDS * 1000;
+    this.g.hud.toast(t('mp.ping.got', { name: this.name(id) }), 3000);
+    this.g.audio.click();
+  }
+
+  private updatePings() {
+    const now = performance.now();
+    for (const [id, tr] of this.pings) {
+      const r = this.remotes.get(id);
+      const left = (tr.until - now) / 1000;
+      if (left <= 0 || !r || !r.snap) {
+        tr.dispose();
+        this.pings.delete(id);
+        continue;
+      }
+      tr.update(this.g.renderPosition, r.pos, this.g.world.hf, now / 1000, left);
+    }
   }
 
   emote(i: number) {
@@ -1112,18 +1216,18 @@ export class Multiplayer {
     this.netBadge.classList.toggle('hidden', this.g.mode !== 'mp' && !lost);
     this.netBadge.classList.toggle('bad', lost);
     this.netBadge.textContent = lost ? `⚠ ${t('mp.reconnecting')}` : `📶 ${ping} ms · ${room.code}`;
-    const live = !!this.info && g.mode === 'mp' && g.state === 'skiing';
+    const live = !!this.info && g.mode === 'mp' && (g.state === 'skiing' || g.riding);
     if (!live) {
       for (const tg of this.tags.values()) tg.el.classList.add('hidden');
       this.selfBubble.el.classList.add('hidden');
       return;
     }
     this.updateTags();
-    if (g.state === 'skiing' && performance.now() - this.panelAt > 200) {
+    if ((g.state === 'skiing' || g.riding) && performance.now() - this.panelAt > 200) {
       this.panelAt = performance.now();
       this.updatePanel();
     }
-    if ((this.kind === 'park' || isTimedTeamKind(this.kind)) && g.state === 'skiing' && this.info) {
+    if ((this.kind === 'park' || isTimedTeamKind(this.kind)) && (g.state === 'skiing' || g.riding) && this.info) {
       // on the clock: show the time left
       const secs = this.kind === 'park' ? PARK_SECONDS : packSeconds(this.info.settings);
       g.hud.setTimer(Math.max(0, secs - Math.max(0, this.raceTime())));

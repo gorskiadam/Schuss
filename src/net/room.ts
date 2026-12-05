@@ -31,6 +31,8 @@ export const TEAM_NAMES = ['blue', 'red'] as const;
 export const TEAM_JACKET = [1, 0] as const;
 /** Snow Park battle length (s) */
 export const PARK_SECONDS = 90;
+/** online laps: seconds a chairlift ride back up takes at normal speed (the real lifts are sped up to this) */
+export const MP_LIFT_SECONDS = 26;
 /** how long the others get after the first finisher before they're DNF (s) */
 export const FINISH_GRACE = 45;
 /** the wolf starts this much later than the runners (s) */
@@ -51,6 +53,10 @@ export interface RoomSettings {
   wolves: number;
   /** Wolf Pack / Team Wolf Tag: round length (s) */
   packTime?: number;
+  /** triple-tap Space super jumps per round: -1 unlimited, 0 off */
+  superJumps?: number;
+  /** R (back to the last checkpoint) and Shift+R (back to the start) allowed */
+  respawn?: boolean;
 }
 
 /** Wolf Pack round length choices (s) */
@@ -61,6 +67,8 @@ export interface Player {
   id: string;
   name: string;
   build: Build;
+  /** skis or a snowboard */
+  gear?: Gear;
   jacket: number;
   ready: boolean;
   /** resort this player's world is built for */
@@ -138,13 +146,18 @@ export type MpEvent =
   | { e: 'emote'; i: number }
   | { e: 'hit'; by: string; hard: boolean }
   | { e: 'caught'; by: string }
+  /** "find me": a trail on the snow leads the others (teammates in team modes) to this player */
+  | { e: 'ping' }
   /** Team Wolf Tag (host): `by` tagged `who`, so `who`'s team are the wolves now */
   | { e: 'swap'; team: 0 | 1; by: string; who: string };
+
+export type Gear = 'ski' | 'board';
 
 export interface Profile {
   id: string;
   name: string;
   build: Build;
+  gear?: Gear;
   jacket: number;
   resort: string;
 }
@@ -192,7 +205,7 @@ export function clearSession() {
 }
 
 export const DEFAULT_ROOM_SETTINGS = (resort: string): RoomSettings => ({
-  resort, route: 'olimpia', kind: 'race', weather: 'bluebird', time: 'noon', collisions: true, boost: -1, ghosts: false, series: 1, wolves: 50, packTime: 180,
+  resort, route: 'olimpia', kind: 'race', weather: 'bluebird', time: 'noon', collisions: true, boost: -1, ghosts: false, series: 1, wolves: 50, packTime: 180, superJumps: -1, respawn: true,
 });
 
 export class Room {
@@ -386,7 +399,7 @@ export class Room {
           pl = { ...p, ready: false, ping: 0, online: true, wins: 0, team: this.openTeam() };
           this.state.players.push(pl);
         }
-        Object.assign(pl, { name: p.name, build: p.build, jacket: p.jacket, resort: p.resort, online: true });
+        Object.assign(pl, { name: p.name, build: p.build, gear: p.gear ?? 'ski', jacket: p.jacket, resort: p.resort, online: true });
         this.offlineSince.delete(pl.id);
         this.linkPlayer.set(link, pl.id);
         this.broadcastState();
@@ -544,6 +557,8 @@ export class Room {
     const name = BOT_NAMES[tier].find((n) => !used.has(n)) ?? `${BOT_NAMES[tier][0]} ${this.state.players.length + 1}`;
     this.state.players.push({
       id: 'bot-' + Math.random().toString(36).slice(2, 8), name, build: 'classic', jacket: BOT_JACKET[tier], ready: true,
+      // about one bot in three rides a snowboard
+      gear: Math.random() < 0.33 ? 'board' : 'ski',
       resort: this.state.settings.resort, ping: 0, online: true, wins: 0, bot: tier, team: t,
     });
     this.broadcastState();
@@ -822,6 +837,7 @@ function pick(p: Partial<Profile>): Partial<Profile> {
   const o: Partial<Profile> = {};
   if (typeof p.name === 'string') o.name = p.name.slice(0, 16);
   if (p.build === 'slim' || p.build === 'classic' || p.build === 'big') o.build = p.build;
+  if (p.gear === 'ski' || p.gear === 'board') o.gear = p.gear;
   if (typeof p.jacket === 'number') o.jacket = p.jacket | 0;
   if (typeof p.resort === 'string') o.resort = p.resort;
   return o;

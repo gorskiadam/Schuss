@@ -41,6 +41,12 @@ export interface Pose {
 }
 
 export type SkierBuild = 'slim' | 'classic' | 'big';
+/** skis or a snowboard */
+export type Gear = 'ski' | 'board';
+/** a snowboarder stands sideways: how far the body turns from the board (rad); regular stance, left foot forward */
+const STANCE = -1.32;
+/** snowboard binding spread: each foot this far from the board centre (m) */
+const BOARD_FOOT = 0.27;
 /** girth of body and coat per build */
 const BUILD: Record<SkierBuild, { girth: number; coat: number; legs: number }> = {
   slim: { girth: 0.84, coat: 0.86, legs: 0.82 },
@@ -123,6 +129,33 @@ function turned(profile: [number, number][], depth: number, seg = 18): THREE.Buf
   const g = new THREE.LatheGeometry(profile.map(([r, y]) => new THREE.Vector2(r, y)), seg);
   g.scale(1, 1, depth);
   return g;
+}
+
+/** a snowboard lying along x, base at y = 0 (nose and tail kicked up a little) */
+function boardGeometry(color: number): Part {
+  const L = 1.56, W = 0.27, R = W / 2;
+  const shape = new THREE.Shape();
+  const half = L / 2 - R;
+  shape.moveTo(-half, -R);
+  shape.lineTo(half, -R);
+  shape.absarc(half, 0, R, -Math.PI / 2, Math.PI / 2, false);
+  shape.lineTo(-half, R);
+  shape.absarc(-half, 0, R, Math.PI / 2, Math.PI * 1.5, false);
+  const g = new THREE.ExtrudeGeometry(shape, { depth: 0.022, bevelEnabled: true, bevelThickness: 0.006, bevelSize: 0.008, bevelSegments: 2, curveSegments: 10 });
+  g.rotateX(-Math.PI / 2);
+  // kick the nose and tail up
+  const pos = g.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const over = Math.max(0, Math.abs(x) - (L / 2 - 0.22));
+    pos.setY(i, pos.getY(i) + over * over * 2.2);
+  }
+  g.computeVertexNormals();
+  const top = paint(g, color);
+  // a contrasting top-sheet stripe and the two bindings
+  const stripe = paint(new THREE.BoxGeometry(L * 0.7, 0.004, 0.05), 0xf2f2ee, M(0, 0.03, 0));
+  const binds = [-1, 1].map((sd) => paint(new THREE.BoxGeometry(0.14, 0.05, 0.24), 0x1b1d21, M(sd * BOARD_FOOT, 0.05, 0)));
+  return mergeGeometries([top, stripe, ...binds])!;
 }
 
 function skiGeometry(color: number): Part {
@@ -228,12 +261,17 @@ export class SkierModel {
   private hands: THREE.Group[] = [];
   private poles: THREE.Group[] = [];
   readonly materials: THREE.MeshStandardMaterial[] = [];
+  /** snowboarders: the body turns sideways inside this group; the board rides under the feet */
+  private stance = new THREE.Group();
+  private board: THREE.Group | null = null;
 
   readonly build: SkierBuild;
+  readonly gear: Gear;
 
-  constructor(colors: SkierColors = PLAYER_COLORS, opts: { ghost?: boolean; build?: SkierBuild } = {}) {
+  constructor(colors: SkierColors = PLAYER_COLORS, opts: { ghost?: boolean; build?: SkierBuild; gear?: Gear } = {}) {
     const ghost = !!opts.ghost;
     this.build = opts.build ?? 'classic';
+    this.gear = opts.gear ?? 'ski';
     const mk = (params: THREE.MeshStandardMaterialParameters) => {
       const m = new THREE.MeshStandardMaterial(params);
       if (ghost) {
@@ -266,15 +304,23 @@ export class SkierModel {
       return m;
     };
 
-    this.root.add(this.body);
+    this.root.add(this.stance);
+    this.stance.add(this.body);
+    const isBoard = this.gear === 'board';
 
-    // ---------------- skis + boots
+    // ---------------- skis + boots (a snowboarder: just the boots, and one board)
     for (const side of [-1, 1]) {
       const g = new THREE.Group();
-      g.position.x = side * 0.12;
-      mesh(bake([skiGeometry(colors.skis), ...bootGeometry(colors.suit)].map((p) => p)), shell, g);
+      g.position.x = side * (isBoard ? BOARD_FOOT : 0.12);
+      mesh(bake(isBoard ? bootGeometry(colors.suit) : [skiGeometry(colors.skis), ...bootGeometry(colors.suit)]), shell, g);
       this.body.add(g);
       this.skis.push(g);
+    }
+    if (isBoard) {
+      // along the body's left-right axis, which the stance turns to point down the hill
+      this.board = new THREE.Group();
+      mesh(boardGeometry(colors.skis), shell, this.board);
+      this.body.add(this.board);
     }
 
     // ---------------- pelvis (hips in ski pants, jacket hem)
@@ -393,6 +439,7 @@ export class SkierModel {
       this.foreArms.push(fa);
       this.hands.push(hand);
       this.poles.push(p);
+      if (isBoard) p.visible = false;
     }
     this.applyBuild();
   }
@@ -450,6 +497,7 @@ export class SkierModel {
 
     // ---------------- seated on a chair (root sits on the seat)
     if (p.seated > 0.5) {
+      this.stance.rotation.set(0, 0, 0);
       this.body.rotation.set(0, 0, 0);
       this.body.position.set(0, 0, 0);
       this.pelvis.position.set(0, 0.1, -0.02);
@@ -472,10 +520,17 @@ export class SkierModel {
         const s = this.skis[i];
         s.position.set(side * (HIP_W + 0.03), kneeY - SHIN - ANKLE + 0.02, kneeZ + 0.04);
         s.rotation.set(0.28, 0, 0);
+        if (this.board && i === 1) {
+          // the board hangs off the front foot
+          this.board.position.set(0, kneeY - SHIN - ANKLE - 0.02, kneeZ + 0.1);
+          this.board.rotation.set(0.28, Math.PI / 2, 0);
+        }
       }
       return;
     }
-    for (const pl of this.poles) pl.visible = true;
+    const board = this.gear === 'board';
+    for (const pl of this.poles) pl.visible = !board;
+    this.stance.rotation.set(0, board ? STANCE : 0, 0);
 
     // ---------------- whole-body tumble / get up / lean into the turn
     const tumbling = p.tumble > 0.01;
@@ -493,6 +548,10 @@ export class SkierModel {
     } else if (Math.abs(p.flip) > 0.001) {
       // trick flip around the centre of mass
       this.rotateBodyAbout(p.flip, 0, p.lean * 0.95, 0.95, 0);
+    } else if (board) {
+      // sideways on a board, carving = leaning onto the toes or the heels
+      this.body.rotation.set(p.lean * 0.75, 0, 0);
+      this.body.position.set(0, 0, 0);
     } else {
       this.body.rotation.set(0, 0, p.lean * 0.95);
       this.body.position.set(0, 0, 0);
@@ -508,7 +567,7 @@ export class SkierModel {
     for (let i = 0; i < 2; i++) {
       const side = i === 0 ? -1 : 1;
       const skate = skateAmt * Math.sin(p.pushPhase + (i === 0 ? 0 : Math.PI));
-      const footX = side * (0.12 + plowOpen * 0.8) - side * HIP_W;
+      const footX = board ? side * (BOARD_FOOT - HIP_W) : side * (0.12 + plowOpen * 0.8) - side * HIP_W;
       // foot (ankle) relative to the hip joint, in body space
       const fy = -(hipH - 0.02 - ANKLE) + Math.max(0, skate) * 0.06;
       const fz = -hipZ + skate * 0.1;
@@ -524,9 +583,18 @@ export class SkierModel {
       s.position.set(side * (0.12 + plowOpen) + skate * side * 0.08, Math.max(0, skate) * 0.06, skate * 0.1);
       const plowYaw = -side * p.plow * 0.35;
       s.rotation.set(0, plowYaw + skate * side * 0.25, -p.lean * 0.6 * (1 + p.edge * 0.01));
+      if (board) {
+        // feet stay in the bindings, slightly ducked out
+        s.position.set(side * BOARD_FOOT, 0, 0);
+        s.rotation.set(0, -side * 0.2, 0);
+      }
+    }
+    if (this.board) {
+      this.board.position.set(0, -0.005, 0);
+      this.board.rotation.set(0, 0, 0);
     }
     // hockey stop: skis sideways, upper body keeps facing down the hill
-    if (p.hockey > 0.01) {
+    if (p.hockey > 0.01 && !board) {
       const turn = p.hockey * 1.25 * (p.lean >= 0 ? 1 : -1);
       for (const s of this.skis) s.rotation.y += turn;
       this.pelvis.rotation.y = turn * 0.55;

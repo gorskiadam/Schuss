@@ -27,6 +27,7 @@ export interface MenuApi {
   /** switch resort (rebuilds the mountain) */
   setResort: (id: string) => void;
   setBuild: (b: 'slim' | 'classic' | 'big') => void;
+  setGear: (g: 'ski' | 'board') => void;
   dailySpec: () => DailySpec;
   click: () => void;
 }
@@ -163,7 +164,12 @@ export class Menus {
             (['slim', 'classic', 'big'] as const).map((b) => h('button', {
               class: `chip ${a.settings.build === b ? 'on' : ''}`,
               onclick: () => { a.click(); a.setBuild(b); this.title(onSettings, onStats); },
-            }, t('build.' + b))))),
+            }, t('build.' + b)))),
+          h('div', { class: 'picker' }, h('span', { class: 'pk' }, t('menu.gear')),
+            (['ski', 'board'] as const).map((g) => h('button', {
+              class: `chip ${(a.settings.gear ?? 'ski') === g ? 'on' : ''}`,
+              onclick: () => { a.click(); a.setGear(g); this.title(onSettings, onStats); },
+            }, t('gear.' + g))))),
         h('div', null, h('button', { class: 'btn ghost', style: { fontSize: '13px' }, onclick: () => { a.click(); a.startSchool(); } }, '⛷ ' + t('menu.school'))),
       ),
       h(

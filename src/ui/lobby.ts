@@ -189,7 +189,7 @@ export class LobbyView {
             : p.ready ? h('span', { class: 'badge ok' }, '✓ ' + t('mp.ready'))
               : h('span', { class: 'badge' }, t('mp.notReady'));
       const sub = p.bot ? t('mp.bot.' + p.bot + '.desc')
-        : `${t('build.' + p.build)}${p.id !== room.me && p.online ? ` · ${p.ping} ms` : ''}`;
+        : `${p.gear === 'board' ? '🏂' : '⛷'} ${t('build.' + p.build)}${p.id !== room.me && p.online ? ` · ${p.ping} ms` : ''}`;
       const other = (p.team ?? 0) === 0 ? 1 : 0;
       const canSwitch = host && teams && room.teamCount(other) < TEAM_MAX;
       return h('div', { class: `mp-player ${p.id === room.me ? 'me' : ''} ${p.bot ? 'is-bot' : ''}` },
@@ -233,6 +233,7 @@ export class LobbyView {
     const me = room.mePlayer;
     this.me.replaceChildren(
       row(t('menu.skier'), (['slim', 'classic', 'big'] as const).map((b) => chip(t('build.' + b), me.build === b, () => { api.click(); api.onProfile({ build: b }); }))),
+      row(t('menu.gear'), (['ski', 'board'] as const).map((g) => chip(t('gear.' + g), (me.gear ?? 'ski') === g, () => { api.click(); api.onProfile({ gear: g }); }))),
       row(t('mp.jacket'), h('div', { class: 'swatches' }, JACKETS.map((_, i) =>
         h('button', { class: `sw ${me.jacket === i ? 'on' : ''}`, style: { background: jacketCss(i) }, 'aria-label': `${t('mp.jacket')} ${i + 1}`, onclick: () => { api.click(); api.onProfile({ jacket: i }); } })))),
       teams ? h('div', { class: 'mp-hint' }, t('mp.teamJacket')) : '',
@@ -273,6 +274,8 @@ export class LobbyView {
       row(t('mp.time'), (['morning', 'noon', 'afternoon', 'sunset'] as const).map((x) => chip(t('mp.time.' + x), s.time === x, () => set({ time: x }), dis))),
       row(t('mp.collisions'), chip(t('mp.on'), s.collisions, () => set({ collisions: true }), dis), chip(t('mp.off'), !s.collisions, () => set({ collisions: false }), dis)),
       row(t('mp.boosts'), ([-1, 3, 5, 10, 0] as const).map((n) => chip(n === -1 ? '∞' : n === 0 ? t('mp.off') : `${n}×`, s.boost === n, () => set({ boost: n }), dis))),
+      row(t('mp.superJumps'), ([-1, 10, 5, 0] as const).map((n) => chip(n === -1 ? '∞' : n === 0 ? t('mp.off') : `🚀 ${n}×`, (s.superJumps ?? -1) === n, () => set({ superJumps: n }), dis))),
+      row(t('mp.respawn'), chip(t('mp.on'), s.respawn !== false, () => set({ respawn: true }), dis), chip(t('mp.off'), s.respawn === false, () => set({ respawn: false }), dis)),
       s.kind === 'race' ? row(t('mp.ghost'), chip(t('mp.on'), s.ghosts, () => set({ ghosts: true }), dis), chip(t('mp.off'), !s.ghosts, () => set({ ghosts: false }), dis)) : '',
       row(t('mp.series'), ([1, 3, 5] as const).map((n) => chip(n === 1 ? t('mp.single') : t('mp.bestOf', { n }), s.series === n, () => set({ series: n }), dis))),
       dis ? h('div', { class: 'mp-hint' }, t('mp.hostPicks')) : '',

@@ -74,7 +74,20 @@ export interface SkierInput {
   brake: boolean;
   tuck: boolean;
   jumpHeld: boolean;
+  /** in the air: ←/→ arrows drift sideways (-1..1) to clear trees */
+  airX?: number;
+  /** in the air: ↑/↓ arrows keep a flip balanced (+1 = lean forward) */
+  airBal?: number;
+  /** in the air: A/D only (spins), when the arrows are used for drifting */
+  airSpin?: number;
 }
+
+/** sideways drift in the air (m/s²), and the most it can add (m/s) */
+export const AIR_DRIFT = 9;
+export const AIR_DRIFT_MAX = 11;
+/** triple-tap Space: the big launch (m/s up, m/s forward) */
+export const SUPER_POP = 13.5;
+export const SUPER_PUSH = 7;
 
 export interface CollisionResult {
   /** push-out normal in xz */
@@ -123,6 +136,7 @@ export interface JumpStats {
 export type SkierEvent =
   | { type: 'land'; impact: number; airTime: number; hard: boolean; jump: JumpStats; wipeout?: boolean }
   | { type: 'takeoff' }
+  | { type: 'superjump' }
   | { type: 'crash'; reason: CrashReason; jump?: JumpStats }
   | { type: 'bounce'; strength: number; kind?: string }
   | { type: 'getup' };
@@ -181,10 +195,16 @@ export class SkierBody {
   /** balance while flipping: keep it near 0 with W (forward) / S (back); too far at landing = wipeout */
   balance = 0;
   private balanceVel = 0;
+  /** how fast the flip balance is drifting (bots read it to keep a flip steady) */
+  get balanceRate() {
+    return this.balanceVel;
+  }
   private balanceDrift = 0;
   private air = { spin: 0, grab: 0, height: 0, x0: 0, z0: 0, charged: false };
   /** extra drag above this speed (park speed check); 0 = off */
   softCap = 0;
+  /** sideways drift used up this jump (m/s) */
+  private airSide = 0;
   /** 0..1 slipstream behind another skier (multiplayer): cuts air drag by up to 40% */
   draft = 0;
   /** a lone burst of speed when crashing so the tumble direction can be animated */
@@ -256,6 +276,31 @@ export class SkierBody {
     this.balanceVel = 0;
     this.balanceDrift = (Math.random() < 0.5 ? -1 : 1) * (0.6 + Math.random() * 0.6);
     this.airPitch = 0;
+    // a flipping rider may spin too and land switch
+    this.trickJump = true;
+    return true;
+  }
+
+  /** triple-tap Space: a huge, fast launch (on the snow or just after a hop). Returns false if not possible */
+  superJump(env: PhysicsEnv): boolean {
+    if (this.crashed || this.gettingUp > 0) return false;
+    const h = this.pos.y - env.height(this.pos.x, this.pos.z);
+    if (!this.grounded && h > 3.5) return false;
+    const hs = Math.hypot(this.vel.x, this.vel.z);
+    const fx = hs > 1 ? this.vel.x / hs : Math.sin(this.yaw), fz = hs > 1 ? this.vel.z / hs : Math.cos(this.yaw);
+    const add = Math.max(0, Math.min(SUPER_PUSH, BOOST_MAX_SPEED - hs));
+    this.vel.x += fx * add;
+    this.vel.z += fz * add;
+    this.vel.y = Math.max(this.vel.y, SUPER_POP);
+    this.compress = 0;
+    this.jumpHold = 0;
+    this.trickJump = true;
+    this.air.charged = true;
+    if (this.grounded) {
+      this.pos.y += 0.05;
+      this.takeoff();
+    } else this.air.charged = true;
+    this.events.push({ type: 'superjump' });
     return true;
   }
 
@@ -464,6 +509,7 @@ export class SkierBody {
 
   private takeoff() {
     this.grounded = false;
+    this.airSide = 0;
     this.airTime = 0;
     this.airPitch = 0;
     this.flipAngle = 0;
@@ -513,17 +559,19 @@ export class SkierBody {
         this.flipAngle = this.flipTarget;
         this.flipAuto = 0;
       } else this.flipAngle += stepA;
-      let ctrl = 0;
-      if (input.push) ctrl -= 3.4; // W: lean forward
-      if (input.brake) ctrl += 3.4; // S: lean back
+      // ↑ leans forward, ↓ leans back (the arrows; W/S when there are no arrow keys, e.g. a bot)
+      const bal = input.airBal ?? ((input.push ? 1 : 0) - (input.brake ? 1 : 0));
+      const ctrl = -bal * 3.4;
       this.balanceVel += (this.balance * 2.4 + this.balanceDrift + ctrl - this.balanceVel * 0.6) * dt;
       this.balance = Math.max(-1.5, Math.min(1.5, this.balance + this.balanceVel * dt));
-      // A/D still steer a little; the skis come round for the landing
-      this.yaw -= this.steerShaped * 0.55 * dt;
-      if (nearSnow && this.flipAuto === 0) this.alignToTravel(dt, 3.5, false);
+      // A/D spin freely (a 180 or 360 on top of the flip), no balancing needed for that
+      const spin = (input.airSpin ?? input.steer) * 4.6;
+      this.yaw -= spin * dt;
+      this.air.spin += spin * dt;
+      if (nearSnow && this.flipAuto === 0 && Math.abs(spin) < 0.5) this.alignToTravel(dt, 3.5, true);
     } else if (tricks) {
       // trick mode: A/D spin, W/S flip, Shift grab (big spins in the park, gentler on mega jumps elsewhere)
-      const spinRate = input.steer * (this.tricksAlways ? 5.2 : 2.6);
+      const spinRate = (input.airSpin ?? input.steer) * (this.tricksAlways ? 5.2 : 3.6);
       this.yaw -= spinRate * dt;
       this.air.spin += spinRate * dt;
       let flipRate = 0;
@@ -541,7 +589,7 @@ export class SkierBody {
           this.flipAngle += Math.sign(d) * Math.min(Math.abs(d), 3.5 * dt);
         }
         // swing the skis to the nearest clean landing (forward or switch) unless still spinning hard
-        if (Math.abs(input.steer) < 0.5 || !this.tricksAlways) this.alignToTravel(dt, 4.5, true);
+        if (Math.abs(input.airSpin ?? input.steer) < 0.5) this.alignToTravel(dt, 4.5, true);
       }
     } else {
       // spin a little in the air
@@ -553,6 +601,25 @@ export class SkierBody {
       if (!input.push && !input.brake) rate -= this.airPitch * 0.9;
       this.airPitch = Math.max(-1.2, Math.min(1.4, this.airPitch + rate * dt));
       if (nearSnow) this.alignToTravel(dt, 3, false);
+    }
+    // ←/→ arrows: drift sideways (around the trees), keeping the speed you have
+    const ax = input.airX ?? 0;
+    if (ax !== 0) {
+      const hs = Math.hypot(this.vel.x, this.vel.z);
+      if (hs > 0.5) {
+        const rx = this.vel.z / hs, rz = -this.vel.x / hs;
+        const side = this.airSide + ax * AIR_DRIFT * dt;
+        if (Math.abs(side) <= AIR_DRIFT_MAX) {
+          this.airSide = side;
+          this.vel.x -= rx * ax * AIR_DRIFT * dt;
+          this.vel.z -= rz * ax * AIR_DRIFT * dt;
+          // no free speed: back to the speed we had
+          const h2 = Math.hypot(this.vel.x, this.vel.z) || 1;
+          const k = hs > 4 ? hs / h2 : 1;
+          this.vel.x *= k;
+          this.vel.z *= k;
+        }
+      }
     }
     this.compress = Math.max(0, this.compress - dt * 3);
     this.edgeDeg *= 0.95;

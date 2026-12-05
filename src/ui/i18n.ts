@@ -103,6 +103,13 @@ const en: Dict = {
   'hud.offcourse': 'Off course: press R to respawn',
   'hud.leanfwd': 'Lean forward (W)!',
   'hud.respawn': 'Back to checkpoint',
+  'hud.respawnOff': "R is switched off in this room: take the chairlift",
+  'hud.superNone': "No super jumps left",
+  'hud.superLeft': "🚀 Super jumps left: {n}",
+  'hud.super': "🚀 SUPER JUMP",
+  'menu.gear': "Gear",
+  'gear.ski': "⛷ Ski",
+  'gear.board': "🏂 Snowboard",
   'hud.improve': 'Improve your time!',
   'hud.newbest': 'New personal best!',
   'hud.go': 'GO!',
@@ -321,7 +328,9 @@ const en: Dict = {
   'wolf.caught': 'The wolf got you!',
   'key.tricks': 'In the air: spin / flip / grab (park, mega jumps)',
   'hud.balance': 'Balance',
-  'key.flips': 'In the air: backflip / front flip, then W/S to balance',
+  'key.flips': 'In the air: backflip / front flip, then ↑/↓ to balance (A/D spin on top)',
+  'key.drift': "In the air: drift left / right (clear the trees)",
+  'key.super': "Super jump: tap Space 3× fast",
 };
 
 const pl: Dict = {
@@ -411,6 +420,13 @@ const pl: Dict = {
   'hud.offcourse': 'Poza trasą: R, by wrócić',
   'hud.leanfwd': 'Pochyl się (W)!',
   'hud.respawn': 'Powrót do punktu kontrolnego',
+  'hud.respawnOff': "R jest wyłączone w tym pokoju: jedź wyciągiem",
+  'hud.superNone': "Brak super skoków",
+  'hud.superLeft': "🚀 Zostało super skoków: {n}",
+  'hud.super': "🚀 SUPER SKOK",
+  'menu.gear': "Sprzęt",
+  'gear.ski': "⛷ Narty",
+  'gear.board': "🏂 Snowboard",
   'hud.improve': 'Popraw swój czas!',
   'hud.newbest': 'Nowy rekord życiowy!',
   'hud.go': 'START!',
@@ -614,7 +630,9 @@ const pl: Dict = {
   'wolf.caught': 'Wilk cię dopadł!',
   'key.tricks': 'W powietrzu: obrót / salto / grab (park, mega skoki)',
   'hud.balance': 'Równowaga',
-  'key.flips': 'W powietrzu: salto w tył / w przód, potem W/S dla równowagi',
+  'key.flips': 'W powietrzu: salto w tył / w przód, potem ↑/↓ dla równowagi (A/D obrót)',
+  'key.drift': "W powietrzu: w lewo / w prawo (omiń drzewa)",
+  'key.super': "Super skok: 3× szybko Spacja",
 };
 
 const it: Dict = {
@@ -704,6 +722,13 @@ const it: Dict = {
   'hud.offcourse': 'Fuori pista: R per tornare',
   'hud.leanfwd': 'In avanti (W)!',
   'hud.respawn': 'Ritorno al checkpoint',
+  'hud.respawnOff': "R è disattivato in questa stanza: prendi la seggiovia",
+  'hud.superNone': "Niente più super salti",
+  'hud.superLeft': "🚀 Super salti rimasti: {n}",
+  'hud.super': "🚀 SUPER SALTO",
+  'menu.gear': "Attrezzatura",
+  'gear.ski': "⛷ Sci",
+  'gear.board': "🏂 Snowboard",
   'hud.improve': 'Migliora il tuo tempo!',
   'hud.newbest': 'Nuovo record personale!',
   'hud.go': 'VIA!',
@@ -907,7 +932,9 @@ const it: Dict = {
   'wolf.caught': 'Il lupo ti ha preso!',
   'key.tricks': 'In volo: rotazione / flip / grab (park, mega salti)',
   'hud.balance': 'Equilibrio',
-  'key.flips': 'In volo: backflip / front flip, poi W/S per l\'equilibrio',
+  'key.flips': 'In volo: backflip / front flip, poi ↑/↓ per l\'equilibrio (A/D per ruotare)',
+  'key.drift': "In volo: sposta a sinistra / destra (evita gli alberi)",
+  'key.super': "Super salto: Spazio 3× veloce",
 };
 
 Object.assign(en, MP_EN);

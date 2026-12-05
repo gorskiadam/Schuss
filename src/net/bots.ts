@@ -103,7 +103,21 @@ export interface BotOpts {
   seed: number;
   /** Wolf Pack: round length (s) */
   packSeconds?: number;
+  /** online laps: the chairlift seat path from the bottom back to the start (f 0..1 → position, returns yaw) */
+  liftPath?: ((f: number, out: { x: number; y: number; z: number }) => number) | null;
+  /** seconds a ride up takes */
+  liftSeconds?: number;
 }
+
+/** Snow Park: entry speed into the kickers, by level */
+const PARK_SPEED: Record<BotTier, number> = { easy: 13.5, normal: 15.5, hard: 17, boss: 18.5 };
+/** Snow Park: how often each level goes for a flip / a spin / a grab, and the biggest spin it tries */
+const PARK_TRICKS: Record<BotTier, { flip: number; spin: number; grab: number; maxTurns: number }> = {
+  easy: { flip: 0, spin: 0.5, grab: 0.6, maxTurns: 0.5 },
+  normal: { flip: 0.15, spin: 0.85, grab: 0.8, maxTurns: 1 },
+  hard: { flip: 0.55, spin: 0.95, grab: 0.9, maxTurns: 1.5 },
+  boss: { flip: 0.9, spin: 1, grab: 1, maxTurns: 2 },
+};
 
 const wrap = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
 const clamp = (v: number, a: number, b: number) => Math.max(a, Math.min(b, v));
@@ -116,6 +130,9 @@ interface AirPlan {
   spinDur: number;
   grabFrom: number;
   grabTo: number;
+  /** a real (auto-rotating) flip, started at t0 */
+  autoFlip: boolean;
+  flipped: boolean;
 }
 
 export class BotDriver {
@@ -169,6 +186,14 @@ export class BotDriver {
   private startS: number;
   private timing: CourseTiming | null;
   private packSeconds: number;
+  private liftPath: BotOpts['liftPath'];
+  private liftSeconds: number;
+  /** seconds on the chairlift so far (-1: not riding) */
+  private rideT = -1;
+  private seatPos = { x: 0, y: 0, z: 0 };
+  get riding() {
+    return this.rideT >= 0;
+  }
   /** Wolf Pack: metres skied in the laps already done */
   private laps = 0;
 
@@ -186,6 +211,8 @@ export class BotDriver {
     this.timing = o.timing;
     this.startS = o.startS;
     this.packSeconds = o.packSeconds ?? 180;
+    this.liftPath = o.liftPath ?? null;
+    this.liftSeconds = o.liftSeconds ?? 26;
     const g = gridSlot(o.slot, o.players);
     this.startLane = g.lateral;
     this.lane = (this.rnd() - 0.5) * 3;
@@ -313,7 +340,8 @@ export class BotDriver {
       const v = Math.sqrt(vc * vc + 2 * 5 * Math.max(0, a - 8));
       if (v < vmax) vmax = v;
     }
-    if (this.kind === 'park') vmax = Math.min(vmax, 15.5);
+    // in the park the better riders carry more speed into the kickers (bigger air, more time for tricks)
+    if (this.kind === 'park') vmax = Math.min(vmax, PARK_SPEED[this.tier]);
     // Wolf Pack is about getting down alive: nobody sensible flies into the wolves at full speed
     if (this.kind === 'pack') vmax = Math.min(vmax, PACK_SPEED[this.tier]);
     return vmax;
@@ -481,26 +509,28 @@ export class BotDriver {
       if (y <= this.env.height(x, z)) break;
     }
     const sk = this.skill;
-    const plan: AirPlan = { t0: this.clock + sk.lag * 0.5, flipDir: 0, flipDur: 0, spinDir: 0, spinDur: 0, grabFrom: 0, grabTo: 0 };
+    const plan: AirPlan = { t0: this.clock + sk.lag * 0.5, flipDir: 0, flipDur: 0, spinDir: 0, spinDur: 0, grabFrom: 0, grabTo: 0, autoFlip: false, flipped: false };
     const usable = T - sk.lag * 0.5 - 0.35;
     const jitter = () => 1 + (this.rnd() * 2 - 1) * sk.sloppy;
-    const FLIP = (Math.PI * 2) / 4.6;
     const SPIN = (Math.PI * 2) / 5.2;
-    if (sk.tricks >= 2 && usable > FLIP * 1.05) {
+    const want = PARK_TRICKS[this.tier];
+    // a real flip (front or back) when the air allows it: the auto-rotation is paced to the landing,
+    // the bot only has to keep it balanced; the better the bot, the more often it goes for it
+    if (usable > 0.75 && this.rnd() < want.flip) {
+      plan.autoFlip = true;
       plan.flipDir = this.rnd() < 0.5 ? 1 : -1;
-      plan.flipDur = FLIP * jitter();
     }
-    if (sk.tricks >= 1 && usable > 0.55) {
-      // 720, 540 (switch), 360 or 180 (switch), whatever fits
-      const turns = [2, 1.5, 1, 0.5].find((n) => SPIN * n < usable * 0.95) ?? 0;
-      if (turns && (sk.tricks >= 2 || turns <= 1)) {
+    // spins: 720, 540 (switch), 360 or 180 (switch), whatever fits and the level allows
+    if (usable > 0.45 && this.rnd() < want.spin) {
+      const turns = [2, 1.5, 1, 0.5].find((n) => n <= want.maxTurns && SPIN * n < usable * (plan.autoFlip ? 0.8 : 0.95)) ?? 0;
+      if (turns) {
         plan.spinDir = this.rnd() < 0.5 ? 1 : -1;
         plan.spinDur = SPIN * turns * jitter();
       }
     }
-    if (usable > 0.6) {
+    if (usable > 0.5 && this.rnd() < want.grab) {
       plan.grabFrom = 0.15;
-      plan.grabTo = Math.max(0.5, usable * 0.8);
+      plan.grabTo = Math.max(0.45, usable * 0.8);
     }
     this.air = plan;
   }
@@ -509,10 +539,16 @@ export class BotDriver {
     const p = this.air!;
     const t = this.clock - p.t0;
     const on = (dur: number) => t >= 0 && t < dur;
+    const b = this.body;
+    // keep the flip balanced (a little PD controller; sloppier bots wobble more)
+    let airBal = 0;
+    if (b.flipActive) airBal = clamp(b.balance * 3 + b.balanceRate * 1.2 + (this.rnd() * 2 - 1) * this.skill.sloppy * 2, -1, 1);
     return {
       steer: on(p.spinDur) ? p.spinDir : 0,
-      push: p.flipDir > 0 && on(p.flipDur),
-      brake: p.flipDir < 0 && on(p.flipDur),
+      airSpin: on(p.spinDur) ? p.spinDir : 0,
+      airBal,
+      push: !p.autoFlip && p.flipDir > 0 && on(p.flipDur),
+      brake: !p.autoFlip && p.flipDir < 0 && on(p.flipDur),
       tuck: t >= p.grabFrom && t < p.grabTo,
       jumpHeld: false,
     };
@@ -541,6 +577,10 @@ export class BotDriver {
       this.timer?.start(0);
     }
     this.clock += dt;
+    if (this.riding) {
+      this.rideStep(dt, ctx);
+      return;
+    }
     // decisions
     this.think -= dt;
     if (this.think <= 0) {
@@ -551,14 +591,21 @@ export class BotDriver {
     }
     while (this.queue.length && this.queue[0].at <= this.clock) this.input = this.queue.shift()!.inp;
     let inp = this.input;
-    if (!b.grounded && this.air && this.kind === 'park') inp = this.airInput();
+    if (!b.grounded && this.air && this.kind === 'park') {
+      const a = this.air;
+      if (a.autoFlip && !a.flipped && this.clock >= a.t0) {
+        a.flipped = true;
+        b.startFlip(a.flipDir as 1 | -1, this.env);
+      }
+      inp = this.airInput();
+    }
     else if (!b.grounded) inp = { ...inp, push: false, brake: false, tuck: false, jumpHeld: false };
     if (this.hopRelease > 0) {
       inp = { ...inp, jumpHeld: this.clock >= this.hopPress && this.clock < this.hopRelease, tuck: false };
       if (this.clock >= this.hopRelease) this.hopRelease = -1;
     }
     b.tricksAlways = this.kind === 'park';
-    b.softCap = this.kind === 'park' ? 16 : 0;
+    b.softCap = this.kind === 'park' ? Math.max(16, PARK_SPEED[this.tier]) : 0;
     const prevS = this.s, prevD = this.d;
     b.step(dt, inp, this.env);
     const p = this.project();
@@ -586,6 +633,10 @@ export class BotDriver {
           if ((this.kind === 'pack' || this.kind === 'teamtag') && this.timing) {
             // Wolf Pack runs on the clock: back to the top for another lap
             this.laps += Math.max(0, this.s - this.startS);
+            if (this.liftPath) {
+              this.rideT = 0;
+              break;
+            }
             this.placeAt(this.startS + 2, 8);
             this.timer = new RunTimer(this.timing);
             this.timer.start(this.clock);
@@ -601,13 +652,50 @@ export class BotDriver {
     }
     // park: back to the top at the bottom, and the clock
     if (this.kind === 'park') {
-      if (this.s > this.route.length - 22 && !b.crashed) this.placeAt(8, 2);
+      if (this.s > this.route.length - 22 && !b.crashed && !this.riding) {
+        if (this.liftPath) this.rideT = 0;
+        else this.placeAt(8, 2);
+      }
       if (ctx.raceTime >= PARK_SECONDS && !this.done) {
         this.finish({ status: 'ok', time: PARK_SECONDS, raw: PARK_SECONDS, penalty: 0, score: this.score });
       }
     }
     this.recover(p.dist);
     this.updatePose(dt);
+  }
+
+  /** on the chairlift back up: sit, enjoy the view, get off at the top */
+  private rideStep(dt: number, ctx: BotContext) {
+    const b = this.body;
+    this.rideT += dt;
+    const sp = this.seatPos;
+    const yaw = this.liftPath!(this.rideT / this.liftSeconds, sp);
+    b.vel.x = (sp.x - b.pos.x) / dt;
+    b.vel.y = (sp.y - b.pos.y) / dt;
+    b.vel.z = (sp.z - b.pos.z) / dt;
+    if (Math.hypot(b.vel.x, b.vel.z) > 60) b.vel.x = b.vel.y = b.vel.z = 0; // the jump onto the next lift
+    b.pos.x = sp.x;
+    b.pos.y = sp.y;
+    b.pos.z = sp.z;
+    b.yaw = yaw;
+    this.pose.seated = 1;
+    const over = this.kind === 'park' ? ctx.raceTime >= PARK_SECONDS : ctx.raceTime >= this.packSeconds;
+    if (over && !this.done) {
+      const t = this.kind === 'park' ? PARK_SECONDS : this.packSeconds;
+      this.finish({ status: 'ok', time: t, raw: t, penalty: 0, score: this.kind === 'park' ? this.score : 0 });
+    }
+    if (this.rideT >= this.liftSeconds) {
+      this.rideT = -1;
+      this.pose.seated = 0;
+      if (this.kind === 'park') this.placeAt(8, 2);
+      else {
+        this.placeAt(this.startS + 2, 8);
+        if (this.timing) {
+          this.timer = new RunTimer(this.timing);
+          this.timer.start(this.clock);
+        }
+      }
+    }
   }
 
   /** get up after a wipeout, and never stay stuck or lost */
@@ -728,6 +816,7 @@ export class BotDriver {
     if (b.boosting) f |= FLAG.boosting;
     if (this.caught) f |= FLAG.caught;
     if (b.tuckAmt > 0.6) f |= FLAG.tuck;
+    if (this.riding) f = (f & ~FLAG.grounded) | FLAG.lift;
     return f;
   }
 }

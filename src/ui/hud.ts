@@ -336,7 +336,8 @@ export class LiftHud {
     );
   }
 
-  update(progress: number, eta: number, mult: number, clock: string, canGetOff: boolean, willGetOff: boolean, keys: { skip: string; speed: string; off: string }) {
+  update(progress: number, eta: number, mult: number, clock: string, canGetOff: boolean, willGetOff: boolean, keys: { skip: string; speed: string; off: string }, canSkip = true) {
+    this.skipBtn.classList.toggle('hidden', !canSkip);
     const f = Math.max(0, Math.min(1, progress));
     this.fill.style.width = `calc((100% - 16px) * ${f})`;
     this.chair.style.left = `calc(8px + (100% - 16px) * ${f})`;

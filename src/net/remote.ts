@@ -1,7 +1,7 @@
 // Other players' skiers: compact snapshots, dead-reckoned prediction with a decaying error offset
 // (no rubber-banding, almost no visible lag), smoothed pose so flips, grabs, tucks and wipeouts look the same.
 import * as THREE from 'three';
-import { SkierModel, DEFAULT_POSE, PLAYER_COLORS, type Pose, type SkierBuild, type SkierColors } from '../skier/model';
+import { SkierModel, DEFAULT_POSE, PLAYER_COLORS, type Pose, type SkierBuild, type SkierColors, type Gear } from '../skier/model';
 import type { Heightfield } from '../world/heightfield';
 
 /** jacket colours players can pick (index 8 = the wolf in Wolf Tag) */
@@ -25,7 +25,7 @@ export const F = {
   tumble: 16, tumbleT: 17, getUp: 18, compress: 19, flip: 20, grab: 21, tumbleSide: 22, tumbleTurns: 23,
   flags: 24, s: 25, score: 26, speed: 27,
 } as const;
-export const FLAG = { crashed: 1, grounded: 2, immune: 4, finished: 8, boosting: 16, caught: 32, out: 64, tuck: 128 } as const;
+export const FLAG = { crashed: 1, grounded: 2, immune: 4, finished: 8, boosting: 16, caught: 32, out: 64, tuck: 128, lift: 256 } as const;
 
 const r2 = (v: number) => Math.round(v * 100) / 100;
 const r3 = (v: number) => Math.round(v * 1000) / 1000;
@@ -70,26 +70,50 @@ export class RemoteSkier {
   private n = new THREE.Vector3();
   private tmp = new THREE.Vector3();
 
-  constructor(id: string, scene: THREE.Scene, build: SkierBuild, jacket: number, wolf: boolean, private scale: number) {
+  private gear: Gear = 'ski';
+
+  constructor(id: string, scene: THREE.Scene, build: SkierBuild, jacket: number, wolf: boolean, private scale: number, gear: Gear = 'ski') {
     this.id = id;
     this.scene = scene;
     this.build = build;
+    this.gear = gear;
     this.jacket = jacket;
     this.wolf = wolf;
     this.model = this.make();
   }
 
   private make() {
-    const m = new SkierModel(colorsFor(this.jacket, this.wolf), { build: this.build });
+    const m = new SkierModel(colorsFor(this.jacket, this.wolf), { build: this.build, gear: this.gear });
     m.root.visible = false;
     m.root.scale.setScalar(this.scale);
     this.scene.add(m.root);
     return m;
   }
 
+  /** a simple chair for a player riding the lift (their chair is not ours: the lifts run on each screen) */
+  private chair: THREE.Group | null = null;
+  private seat() {
+    if (this.chair) return this.chair;
+    const g = new THREE.Group();
+    const mat = new THREE.MeshLambertMaterial({ color: 0x30363e });
+    const add = (w: number, h: number, d: number, x: number, y: number, z: number) => {
+      const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+      m.position.set(x, y, z);
+      g.add(m);
+    };
+    add(1.1, 0.08, 0.55, 0, -0.05, 0.05); // seat
+    add(1.1, 0.6, 0.06, 0, 0.25, -0.22); // back
+    add(0.06, 2.6, 0.06, 0, 1.55, -0.22); // hanger
+    add(1.1, 0.05, 0.05, 0, 0.55, 0.45); // bar
+    this.scene.add(g);
+    this.chair = g;
+    return g;
+  }
+
   /** change build / jacket / wolf costume */
-  setLook(build: SkierBuild, jacket: number, wolf: boolean) {
-    if (build === this.build && jacket === this.jacket && wolf === this.wolf) return;
+  setLook(build: SkierBuild, jacket: number, wolf: boolean, gear: Gear = 'ski') {
+    if (build === this.build && jacket === this.jacket && wolf === this.wolf && gear === this.gear) return;
+    this.gear = gear;
     this.build = build;
     this.jacket = jacket;
     this.wolf = wolf;
@@ -106,6 +130,11 @@ export class RemoteSkier {
       if (m.geometry) m.geometry.dispose();
     });
     for (const mt of this.model.materials) mt.dispose();
+    if (this.chair) {
+      this.scene.remove(this.chair);
+      this.chair.traverse((o) => (o as THREE.Mesh).geometry?.dispose());
+      this.chair = null;
+    }
   }
 
   get crashed() {
@@ -121,7 +150,10 @@ export class RemoteSkier {
     return (this.flags & FLAG.finished) !== 0;
   }
   get out() {
-    return (this.flags & (FLAG.out | FLAG.caught)) !== 0;
+    return (this.flags & (FLAG.out | FLAG.caught | FLAG.lift)) !== 0;
+  }
+  get onLift() {
+    return (this.flags & FLAG.lift) !== 0;
   }
 
   /** a new snapshot arrived */
@@ -154,7 +186,8 @@ export class RemoteSkier {
     const age = Math.min(0.25, Math.max(0, (hostNow - d[F.t]) / 1000));
     out.set(d[F.x] + d[F.vx] * age, d[F.y], d[F.z] + d[F.vz] * age);
     const g = hf.height(out.x, out.z);
-    if ((d[F.flags] & FLAG.grounded) !== 0) out.y = g;
+    if ((d[F.flags] & FLAG.lift) !== 0) out.y = d[F.y] + d[F.vy] * age;
+    else if ((d[F.flags] & FLAG.grounded) !== 0) out.y = g;
     else out.y = Math.max(g, d[F.y] + d[F.vy] * age - 4.9 * age * age);
     this.vel.set(d[F.vx], d[F.vy], d[F.vz]);
     return out;
@@ -195,7 +228,21 @@ export class RemoteSkier {
     if (p.push > 0.1) p.pushPhase += dt * 7.2;
     const m = this.model;
     m.root.visible = visible && this.silence() < 12 && (this.flags & FLAG.out) === 0;
+    if (this.chair) this.chair.visible = m.root.visible && this.onLift;
     if (!m.root.visible) return;
+    if (this.onLift) {
+      // on the chairlift: sitting, high above the snow
+      this.pos.copy(this.predicted).add(this.err);
+      const c = this.seat();
+      c.visible = true;
+      c.position.copy(this.pos);
+      c.rotation.set(0, this.yaw, 0);
+      m.root.position.copy(this.pos);
+      m.root.rotation.set(0, this.yaw, 0);
+      m.root.scale.setScalar(this.scale);
+      m.pose({ ...DEFAULT_POSE, seated: 1 });
+      return;
+    }
     hf.normal(this.pos.x, this.pos.z, this.n);
     m.place(this.pos, this.yaw, this.n, this.crashed ? 0.9 : this.grounded ? 0.65 : 0.2);
     m.root.scale.setScalar(this.scale);
