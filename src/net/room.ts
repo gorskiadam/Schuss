@@ -45,7 +45,13 @@ export interface RoomSettings {
   series: 1 | 3 | 5;
   /** Wolf Pack: wolves on the run */
   wolves: number;
+  /** Wolf Pack: round length (s) */
+  packTime?: number;
 }
+
+/** Wolf Pack round length choices (s) */
+export const PACK_TIMES = [120, 180, 300] as const;
+export const packSeconds = (s: RoomSettings) => s.packTime && s.packTime > 0 ? s.packTime : 180;
 
 export interface Player {
   id: string;
@@ -94,7 +100,7 @@ export interface PlayerResult {
   topSpeed: number;
   stars: number;
   caught: number;
-  /** metres down the run when it ended (caught skiers are ranked by how far they got) */
+  /** metres skied down the run (Wolf Pack: in all laps together) */
   dist?: number;
 }
 
@@ -108,6 +114,8 @@ export interface Standing extends PlayerResult {
 export interface TeamResult {
   team: 0 | 1;
   place: number;
+  /** Wolf Pack: one point for every time a wolf caught someone on the other team */
+  points: number;
   finished: number;
   caught: number;
   members: number;
@@ -174,7 +182,7 @@ export function clearSession() {
 }
 
 export const DEFAULT_ROOM_SETTINGS = (resort: string): RoomSettings => ({
-  resort, route: 'olimpia', kind: 'race', weather: 'bluebird', time: 'noon', collisions: true, boost: -1, ghosts: false, series: 1, wolves: 50,
+  resort, route: 'olimpia', kind: 'race', weather: 'bluebird', time: 'noon', collisions: true, boost: -1, ghosts: false, series: 1, wolves: 50, packTime: 180,
 });
 
 export class Room {
@@ -205,6 +213,8 @@ export class Room {
   scores = new Map<string, number>();
   splits = new Map<string, number[]>();
   standings: Standing[] = [];
+  /** Wolf Pack: times each skier was caught this round */
+  packCaught = new Map<string, number>();
   private firstResultAt = 0;
   /** players the host removed: they can't come back to this room */
   private kicked = new Set<string>();
@@ -649,6 +659,7 @@ export class Room {
     this.results.clear();
     this.scores.clear();
     this.splits.clear();
+    this.packCaught.clear();
     this.standings = [];
     this.firstResultAt = 0;
     this.onStart(s);
@@ -689,6 +700,7 @@ export class Room {
         if (!this.firstResultAt && e.r.status === 'ok') this.firstResultAt = performance.now();
       }
     } else if (e.e === 'score') this.scores.set(id, e.score);
+    else if (e.e === 'caught' && e.by === 'wolf' && this.start?.settings.kind === 'pack') this.packCaught.set(id, (this.packCaught.get(id) ?? 0) + 1);
     else if (e.e === 'split') {
       const a = this.splits.get(id) ?? [];
       a[e.i] = e.time;
@@ -705,18 +717,18 @@ export class Room {
     const racers = st.players.filter((p) => s.order.includes(p.id));
     const online = racers.filter((p) => p.online);
     let over = false;
-    if (s.settings.kind === 'park') {
-      over = now > s.at + PARK_SECONDS * 1000 + 2500 || online.every((p) => this.results.has(p.id));
+    if (s.settings.kind === 'park' || s.settings.kind === 'pack') {
+      // on the clock
+      const secs = s.settings.kind === 'park' ? PARK_SECONDS : packSeconds(s.settings);
+      over = now > s.at + secs * 1000 + 2500 || online.every((p) => this.results.has(p.id));
     } else {
       const runners = online.filter((p) => p.id !== s.wolfId);
       const counted = s.settings.kind === 'tag' ? runners : online;
       over = counted.every((p) => this.results.has(p.id));
-      // Wolf Pack runs are long and full of stops: more time for the rest
-      const grace = s.settings.kind === 'pack' ? FINISH_GRACE * 2 : FINISH_GRACE;
-      if (this.firstResultAt && performance.now() - this.firstResultAt > grace * 1000) over = true;
+      if (this.firstResultAt && performance.now() - this.firstResultAt > FINISH_GRACE * 1000) over = true;
     }
     // nobody left to race against, or the race is taking forever
-    if (online.length < 1 || now > s.at + 8 * 60 * 1000) over = true;
+    if (online.length < 1 || now > s.at + (s.settings.kind === 'pack' ? packSeconds(s.settings) + 60 : 8 * 60) * 1000) over = true;
     if (!over) return;
     const teamOf = new Map(racers.map((p) => [p.id, (p.team ?? 0) as 0 | 1]));
     const standings = this.computeStandings(s, racers.map((p) => p.id), teamOf);
@@ -745,7 +757,7 @@ export class Room {
   }
 
   computeStandings(s: StartInfo, ids: string[], teamOf = new Map<string, 0 | 1>()): Standing[] {
-    return computeStandings(s, ids, this.results, this.scores, teamOf);
+    return computeStandings(s, ids, this.results, this.scores, teamOf, this.packCaught);
   }
 
   /** leave the room (host: closes it for everyone) */
@@ -776,7 +788,7 @@ function pick(p: Partial<Profile>): Partial<Profile> {
 
 /** final order of a round (pure, unit tested) */
 export function computeStandings(s: StartInfo, ids: string[], results: Map<string, PlayerResult>, scores: Map<string, number>,
-  teamOf: Map<string, 0 | 1> = new Map()): Standing[] {
+  teamOf: Map<string, 0 | 1> = new Map(), packCaught: Map<string, number> = new Map()): Standing[] {
   const dnf: PlayerResult = { status: 'dnf', time: Infinity, raw: Infinity, penalty: 0, score: 0, topSpeed: 0, stars: 0, caught: 0 };
   const rows: Standing[] = ids.map((id) => {
     const r = results.get(id) ?? { ...dnf, score: scores.get(id) ?? 0 };
@@ -784,9 +796,10 @@ export function computeStandings(s: StartInfo, ids: string[], results: Map<strin
   });
   const kind = s.settings.kind;
   if (kind === 'pack') {
-    // finishers by time, then the caught by how far they got
-    const key = (r: Standing) => (r.status === 'ok' ? r.time : r.status === 'caught' ? 1e6 - (r.dist ?? 0) : 2e6);
-    rows.sort((a, b) => key(a) - key(b));
+    // the catches everybody saw happen count (also for someone who left early)
+    for (const r of rows) r.caught = Math.max(r.caught ?? 0, packCaught.get(r.id) ?? 0);
+    // fewest times caught, then who skied furthest; anyone who gave up goes last
+    rows.sort((a, b) => (a.status === 'dnf' ? 1 : 0) - (b.status === 'dnf' ? 1 : 0) || a.caught - b.caught || (b.dist ?? 0) - (a.dist ?? 0));
   } else if (kind === 'park') {
     rows.sort((a, b) => b.score - a.score);
   } else if (kind === 'tag') {
@@ -806,18 +819,19 @@ export function computeStandings(s: StartInfo, ids: string[], results: Map<strin
   return rows;
 }
 
-/** Wolf Pack: the team with more skiers down wins; tie: the faster best time, then who got further */
+/** Wolf Pack: a point for every time a wolf caught someone on the other team; more points wins (equal = draw) */
 export function computeTeams(rows: Standing[]): TeamResult[] {
+  const lost = [0, 1].map((team) => rows.filter((r) => r.team === team).reduce((a, r) => a + (r.caught ?? 0), 0));
   const teams: TeamResult[] = ([0, 1] as const).map((team) => {
     const m = rows.filter((r) => r.team === team);
     const ok = m.filter((r) => r.status === 'ok');
     return {
-      team, place: 0, members: m.length, finished: ok.length, caught: m.filter((r) => r.status === 'caught').length,
+      team, place: 0, points: lost[team ? 0 : 1], members: m.length, finished: ok.length, caught: lost[team],
       best: ok.length ? Math.min(...ok.map((r) => r.time)) : Infinity,
-      dist: m.reduce((a, r) => a + (r.status === 'ok' ? 1e5 : r.dist ?? 0), 0),
+      dist: m.reduce((a, r) => a + (r.dist ?? 0), 0),
     };
   });
-  const cmp = (a: TeamResult, b: TeamResult) => b.finished - a.finished || a.best - b.best || b.dist - a.dist;
+  const cmp = (a: TeamResult, b: TeamResult) => b.points - a.points;
   teams.sort(cmp);
   teams[0].place = 1;
   teams[1].place = cmp(teams[0], teams[1]) === 0 ? 1 : 2;

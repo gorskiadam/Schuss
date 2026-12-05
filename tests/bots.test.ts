@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import { generateWorld, type WorldData } from '../src/world/terrainGen';
 import { BotDriver, BOT_STEP } from '../src/net/bots';
-import { wolfSpots, PACK } from '../src/net/pack';
+import { wolfSpots, PACK, PackSim, roamAt, makeWolves } from '../src/net/pack';
 import { BOT_TIERS, type PlayerResult } from '../src/net/room';
 
 let world: WorldData;
@@ -48,14 +48,65 @@ describe('bots', () => {
     expect(r!.time).toBeLessThan(gold + 8);
   }, 30000);
 
-  it('wolf spots are spread out along the run', () => {
+  it('wolves roam the whole run, spread out, walking slowly', () => {
     for (const id of ['olimpia', 'red', 'blue']) {
       const r = world.routes.find((x) => x.def.id === id)!;
       const tm = r.def.timing!;
       const spots = wolfSpots(r, world.hf, 50, 7, tm.start * r.length, tm.finish * r.length);
-      expect(spots.length).toBeGreaterThan(20);
+      expect(spots.length).toBeGreaterThan(id === 'blue' ? 30 : 45);
       expect(spots.length).toBeLessThanOrEqual(50);
-      for (let i = 1; i < spots.length; i++) expect(spots[i].s - spots[i - 1].s).toBeGreaterThan(PACK.minSpacing * 0.45);
+      for (let i = 1; i < spots.length; i++) expect(spots[i].s - spots[i - 1].s).toBeGreaterThan(PACK.minSpacing * 0.35);
+      // a roaming wolf moves smoothly, never faster than a trot, and stays near its patch
+      for (const w of makeWolves(spots).slice(0, 10)) {
+        let prev = roamAt(w, 0), top = 0;
+        for (let t = 0.05; t < 60; t += 0.05) {
+          const p = roamAt(w, t);
+          expect(Math.hypot(p.x - prev.x, p.z - prev.z)).toBeLessThan(0.2);
+          expect(Math.hypot(p.x - w.hx, p.z - w.hz)).toBeLessThan(11);
+          top = Math.max(top, p.speed);
+          prev = p;
+        }
+        expect(top).toBeLessThan(3);
+        expect(top).toBeGreaterThan(0.5);
+      }
     }
   });
+
+  it('a timed Wolf Pack round: bots lap the run, get caught now and then, the boss least', () => {
+    const r = world.routes.find((x) => x.def.id === 'olimpia')!;
+    const tm = r.def.timing!;
+    const startS = tm.start * r.length, finishS = tm.finish * r.length;
+    const timing = { startS, finishS, splits: [], gates: [] };
+    const caught: Record<string, number> = {};
+    const dist: Record<string, number> = {};
+    for (let rep = 0; rep < 2; rep++) {
+      const sim = new PackSim(wolfSpots(r, world.hf, 50, 11 + rep, startS, finishS));
+      const bots = BOT_TIERS.map((tier, i) => new BotDriver({ id: tier, tier, kind: 'pack', route: r, hf: world.hf, hash: null, slot: i,
+        players: 4, startS, timing, boosts: -1, isWolf: false, seed: 5 + i + rep * 31, packSeconds: 180 }));
+      for (let t = 0; t < 182 && bots.some((b) => !b.done); t += BOT_STEP) {
+        const ev = sim.step(BOT_STEP, bots.map((b) => ({ id: b.id, x: b.body.pos.x, z: b.body.pos.z, vx: b.body.vel.x, vz: b.body.vel.z,
+          h: b.height(), out: b.done, immune: b.immune, local: true })), t);
+        for (const c of ev.caught) bots.find((b) => b.id === c.id)!.catchMe('wolf');
+        const charging = sim.wolves.flatMap((w, i) => (w.mood === 1 ? [{ w, i }] : []));
+        for (const b of bots) {
+          b.step({ raceTime: t, others: [],
+            wolves: charging.map(({ w, i }) => ({ i, x: w.x, z: w.z, vx: Math.sin(w.yaw) * w.speed, vz: Math.cos(w.yaw) * w.speed, mine: w.target === b.id })),
+            roamers: sim.wolves.filter((w) => w.mood === 0 && Math.abs(w.x - b.body.pos.x) < 45 && Math.abs(w.z - b.body.pos.z) < 45) });
+        }
+      }
+      for (const b of bots) {
+        const fin = b.events.find((e) => e.e === 'finish') as { e: 'finish'; r: PlayerResult } | undefined;
+        expect(fin?.r.status).toBe('ok');
+        caught[b.id] = (caught[b.id] ?? 0) + b.events.filter((e) => e.e === 'caught').length;
+        dist[b.id] = (dist[b.id] ?? 0) + (fin?.r.dist ?? 0);
+      }
+    }
+    // the boss skis further and gets caught less than the easy bot; nobody is caught all the time
+    expect(dist.boss).toBeGreaterThan(dist.easy);
+    expect(dist.boss).toBeGreaterThan(r.length);
+    expect(caught.boss).toBeLessThan(caught.easy);
+    // 2 rounds: the boss is caught only a few times, the easy bot often but not all the time
+    expect(caught.boss).toBeLessThan(8);
+    for (const k of BOT_TIERS) expect(caught[k]).toBeLessThan(30);
+  }, 120000);
 });

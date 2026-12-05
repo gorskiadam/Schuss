@@ -82,6 +82,8 @@ export interface BotContext {
   wolf?: BotOthers | null;
   /** Wolf Pack: charging wolves */
   wolves?: BotWolf[];
+  /** Wolf Pack: roaming wolves nearby (steer round them) */
+  roamers?: { x: number; z: number }[];
 }
 
 export interface BotOpts {
@@ -99,6 +101,8 @@ export interface BotOpts {
   boosts: number;
   isWolf: boolean;
   seed: number;
+  /** Wolf Pack: round length (s) */
+  packSeconds?: number;
 }
 
 const wrap = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
@@ -162,6 +166,10 @@ export class BotDriver {
   private pushTap = 0;
   private buf: Obstacle[] = [];
   private startS: number;
+  private timing: CourseTiming | null;
+  private packSeconds: number;
+  /** Wolf Pack: metres skied in the laps already done */
+  private laps = 0;
 
   constructor(o: BotOpts) {
     this.id = o.id;
@@ -173,7 +181,9 @@ export class BotDriver {
     this.rnd = mulberry32(o.seed);
     this.boostsLeft = o.isWolf ? -1 : o.boosts;
     this.timer = o.timing ? new RunTimer(o.timing) : null;
+    this.timing = o.timing;
     this.startS = o.startS;
+    this.packSeconds = o.packSeconds ?? 180;
     const g = gridSlot(o.slot, o.players);
     this.startLane = g.lateral;
     this.lane = (this.rnd() - 0.5) * 3;
@@ -225,6 +235,11 @@ export class BotDriver {
 
   get out() {
     return this.caught;
+  }
+
+  /** metres skied down the run (Wolf Pack: all laps) */
+  get dist() {
+    return this.laps + Math.max(0, this.s - this.startS);
   }
 
   /** skis above the snow */
@@ -339,6 +354,14 @@ export class BotDriver {
         const lat = dx * rx + dz * rz;
         const osp = o.vx * fx + o.vz * fz;
         if (along > 0 && along < 4 + sp * 0.4 && Math.abs(lat) < 2.4 && osp < sp + 1) this.avoid = lat >= 0 ? -3 : 3;
+      }
+      // Wolf Pack: steer round wolves standing in the way (the better the bot, the earlier it sees them)
+      const look = 1 - this.skill.hopMiss;
+      for (const w of ctx.roamers ?? []) {
+        const dx = w.x - b.pos.x, dz = w.z - b.pos.z;
+        const along = dx * fx + dz * fz;
+        const lat = dx * rx + dz * rz;
+        if (along > 0 && along < 5 + sp * 0.7 * look && Math.abs(lat) < 2.6) this.avoid = lat >= 0 ? -3.5 : 3.5;
       }
       // Wolf Tag runner: get away from the wolf sideways
       if (ctx.wolf && !ctx.wolf.out) {
@@ -546,10 +569,21 @@ export class BotDriver {
       for (const ev of tm.update(prevS, this.s, prevD, this.d, this.clock - dt, this.clock)) {
         if (ev.type === 'split') this.events.push({ e: 'split', i: ev.index, time: ev.time });
         else if (ev.type === 'finish') {
+          if (this.kind === 'pack' && this.timing) {
+            // Wolf Pack runs on the clock: back to the top for another lap
+            this.laps += Math.max(0, this.s - this.startS);
+            this.placeAt(this.startS + 2, 8);
+            this.timer = new RunTimer(this.timing);
+            this.timer.start(this.clock);
+            break;
+          }
           this.finished = true;
           this.finish({ status: 'ok', time: ev.time, raw: ev.raw, penalty: ev.penalty, score: this.score });
         }
       }
+    }
+    if (this.kind === 'pack' && ctx.raceTime >= this.packSeconds && !this.done) {
+      this.finish({ status: 'ok', time: this.packSeconds, raw: this.packSeconds, penalty: 0, score: 0 });
     }
     // park: back to the top at the bottom, and the clock
     if (this.kind === 'park') {
@@ -569,7 +603,7 @@ export class BotDriver {
     if (b.crashed) {
       if (b.crashTime > 1.5 && (b.speed < 2.5 || b.crashTime > 4) && !this.crashHandled) {
         this.crashHandled = true;
-        this.immuneUntil = this.clock + 2.5;
+        this.immuneUntil = Math.max(this.immuneUntil, this.clock + 2.5);
         if (Math.abs(this.d) > r.widthAt(this.s).width / 2 + 6) this.placeAt(this.s, 0);
         else {
           const q = r.pointAt(this.s);
@@ -607,6 +641,17 @@ export class BotDriver {
   /** the host decided this bot was caught (Wolf Tag: by the wolf; Wolf Pack: by a wolf) */
   catchMe(by: string) {
     if (this.done) return;
+    if (this.kind === 'pack') {
+      // Wolf Pack: down it goes (a point for the other team), then up and on
+      if (this.immune) return;
+      this.body.crash('wolf');
+      this.body.events.length = 0;
+      this.events.push({ e: 'caught', by });
+      this.immuneUntil = this.clock + 4.5;
+      this.queue.length = 0;
+      this.hopRelease = -1;
+      return;
+    }
     this.caught = true;
     this.body.crash('wolf');
     this.body.events.length = 0;
@@ -627,7 +672,7 @@ export class BotDriver {
       ...r,
       time: isFinite(r.time) ? r.time : 1e9,
       raw: isFinite(r.raw) ? r.raw : 1e9,
-      topSpeed: this.topSpeed, stars: this.stars, caught: 0, dist: Math.max(0, this.s - this.startS),
+      topSpeed: this.topSpeed, stars: this.stars, caught: 0, dist: this.dist,
     };
     this.events.push({ e: 'finish', r: res });
   }

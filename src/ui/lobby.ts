@@ -4,7 +4,7 @@ import { t } from './i18n';
 import { RESORTS } from '../data/course';
 import { formatTime, medalFor } from '../modes/timing';
 import {
-  cleanCode, MAX_PLAYERS, TEAM_MAX, TEAM_JACKET, BOT_TIERS, isTeamKind,
+  cleanCode, MAX_PLAYERS, TEAM_MAX, TEAM_JACKET, BOT_TIERS, isTeamKind, PACK_TIMES, packSeconds,
   type Room, type RoomSettings, type Standing, type StartInfo, type Profile, type MpRoute, type Player, type BotTier, type TeamResult,
 } from '../net/room';
 import { JACKETS, jacketCss } from '../net/remote';
@@ -259,7 +259,8 @@ export class LobbyView {
           chip('🛹 ' + t('mp.kind.park'), s.kind === 'park', () => set({ kind: 'park' }), dis),
           chip('🐺 ' + t('mp.kind.tag'), s.kind === 'tag', () => set({ kind: 'tag' }), dis)),
       h('div', { class: 'mp-kind-desc' }, t('mp.kind.' + s.kind + '.desc')),
-      s.kind === 'pack' ? row(t('mp.wolves'), ([25, 50, 80] as const).map((n) => chip(`🐺 ${n}`, s.wolves === n, () => set({ wolves: n }), dis))) : '',
+      s.kind === 'pack' ? row(t('mp.packTime'), PACK_TIMES.map((n) => chip(`⏱ ${n / 60} min`, packSeconds(s) === n, () => set({ packTime: n }), dis))) : '',
+      s.kind === 'pack' ? row(t('mp.wolves'), ([30, 50, 80, 120] as const).map((n) => chip(`🐺 ${n}`, s.wolves === n, () => set({ wolves: n }), dis))) : '',
       row(t('menu.resort'), RESORTS.map((r) => chip(`${r.flag} ${r.name}`, r.id === s.resort, () => set({ resort: r.id }), dis))),
       s.kind !== 'park'
         ? row(t('mp.run'), (['olimpia', 'red', 'blue'] as const).map((id) =>
@@ -353,19 +354,21 @@ export class ResultsView {
         h('div', { class: `mp-team-res ${tr.place === 1 && a.place !== b.place ? 'win' : ''}` },
           h('i', { class: 'swatch', style: { background: jacketCss(TEAM_JACKET[tr.team]) } }),
           h('b', null, teamName(tr.team)),
-          h('span', null, t('mp.teamLine', { n: tr.finished, m: tr.members, c: tr.caught })),
-          isFinite(tr.best) ? h('small', null, ` · ${formatTime(tr.best)}`) : '')));
+          h('span', null, t('mp.teamLine', { p: tr.points, c: tr.caught })),
+          h('small', null, ` · ${(tr.dist / 1000).toFixed(1)} km`))));
     }
     const kmh = (ms: number) => `${Math.round(ms * 3.6)} km/h`;
     const rows = standings.map((s) => {
       let main: string;
       if (kind === 'park') main = `${s.score.toLocaleString('en-US')} ${t('mp.pts')}`;
+      else if (kind === 'pack') main = s.status === 'dnf' ? 'DNF' : s.caught ? `🐺 ${t('mp.pack.caughtN', { n: s.caught })}` : `🛡 ${t('mp.pack.clean')}`;
       else if (s.wolf && kind === 'tag') main = `🐺 ${t('mp.caughtN', { n: s.caught })}`;
       else if (s.status === 'ok') main = formatTime(s.time);
-      else if (s.status === 'caught') main = kind === 'pack' && s.dist ? `🐺 ${t('mp.caught')} · ${Math.round(s.dist)} m` : `🐺 ${t('mp.caught')}`;
+      else if (s.status === 'caught') main = `🐺 ${t('mp.caught')}`;
       else main = 'DNF';
-      const m = kind !== 'park' && s.status === 'ok' && medals && !s.wolf ? medalFor(s.time, medals) : null;
-      const gap = kind !== 'park' && s.status === 'ok' && win && win.status === 'ok' && s.place > 1 && !win.wolf ? `+${(s.time - win.time).toFixed(2)}` : '';
+      const m = kind !== 'park' && kind !== 'pack' && s.status === 'ok' && medals && !s.wolf ? medalFor(s.time, medals) : null;
+      const gap = kind === 'pack' ? (s.dist ? `${(s.dist / 1000).toFixed(1)} km` : '')
+        : kind !== 'park' && s.status === 'ok' && win && win.status === 'ok' && s.place > 1 && !win.wolf ? `+${(s.time - win.time).toFixed(2)}` : '';
       return h('tr', { class: s.id === room.me ? 'me' : '' },
         h('td', { class: 'pl' }, s.place === 1 && !teamMode ? '🏆' : String(s.place)),
         h('td', null, h('i', { class: 'swatch', style: { background: jacketCss(jacket(s.id), s.wolf) } }), h('b', null, name(s.id))),
@@ -385,7 +388,7 @@ export class ResultsView {
         h('h2', null, headline)),
       teamBox,
       h('table', { class: 'mp-table' },
-        h('thead', null, h('tr', null, h('th', null, '#'), h('th', null, t('mp.player')), h('th', null, kind === 'park' ? t('park.score') : t('hud.time')), h('th', null, ''), h('th', null, t('mp.top')), h('th', null, t('mp.jumps')))),
+        h('thead', null, h('tr', null, h('th', null, '#'), h('th', null, t('mp.player')), h('th', null, kind === 'park' ? t('park.score') : kind === 'pack' ? t('mp.pack.col') : t('hud.time')), h('th', null, ''), h('th', null, t('mp.top')), h('th', null, t('mp.jumps')))),
         h('tbody', null, rows)),
       series ? h('div', { class: 'mp-series' },
         st.seriesWinner ? h('b', null, `🏆 ${teamMode ? t('mp.seriesWonTeam', { team: teamName(rowTeam(st.seriesWinner)) }) : t('mp.seriesWon', { name: name(st.seriesWinner) })}`) : h('span', null, t('mp.seriesTo', { n: need })),

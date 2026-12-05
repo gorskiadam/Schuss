@@ -3,12 +3,12 @@
 import * as THREE from 'three';
 import type { Game } from '../core/game';
 import {
-  Room, newCode, myId, savedSession, clearSession, PARK_SECONDS, WOLF_DELAY, FINISH_GRACE, TEAM_JACKET, isTeamKind,
+  Room, newCode, myId, savedSession, clearSession, PARK_SECONDS, WOLF_DELAY, FINISH_GRACE, TEAM_JACKET, isTeamKind, packSeconds,
   type StartInfo, type Standing, type MpEvent, type Profile, type PlayerResult, type RoomSettings, type Player, type TeamResult,
 } from './room';
 import { RemoteSkier, packSnap, FLAG, jacketCss } from './remote';
 import { BotDriver, BOT_STEP, type BotContext, type BotOthers } from './bots';
-import { PackSim, PackView, wolfSpots, decodePack, coastPack, catchCheck, PACK, type Wolf, type PackSkier } from './pack';
+import { PackSim, PackView, wolfSpots, makeWolves, decodePack, coastPack, catchCheck, PACK, type Wolf, type PackSkier } from './pack';
 import type { SkierBody } from '../skier/physics';
 import { EntryView, LobbyView, ResultsView } from '../ui/lobby';
 import { RESORT, RESORTS } from '../data/course';
@@ -140,6 +140,8 @@ export class Multiplayer {
   private wolves: Wolf[] = [];
   private packSentAt = 0;
   private dodgeCool = 0;
+  /** Wolf Pack: metres skied in laps already done */
+  private packLaps = 0;
   teams: TeamResult[] = [];
 
   constructor(g: Game, uiRoot: HTMLElement) {
@@ -434,7 +436,7 @@ export class Multiplayer {
         this.bots.set(id, new BotDriver({
           id, tier: p.bot, kind: s.settings.kind, route: course.route, hf: this.g.world.hf, hash: this.g.forest.hash,
           slot: i, players: s.order.length, startS: course.startS, timing: course.timing, boosts: s.settings.boost,
-          isWolf: id === s.wolfId, seed: hashStr(id) + s.round * 7919,
+          isWolf: id === s.wolfId, seed: hashStr(id) + s.round * 7919, packSeconds: packSeconds(s.settings),
         }));
       });
     }
@@ -444,7 +446,7 @@ export class Multiplayer {
       if (room.isHost) {
         this.packSim = new PackSim(spots);
         this.wolves = this.packSim.wolves;
-      } else this.wolves = new PackSim(spots).wolves;
+      } else this.wolves = makeWolves(spots);
       this.packView = new PackView(this.wolves.length, this.g.world.hf);
       this.g.scene.add(this.packView.group);
     }
@@ -455,7 +457,7 @@ export class Multiplayer {
     }
     const kindName = t('mp.kind.' + s.settings.kind);
     const sub = s.settings.kind === 'tag' && !this.isWolf ? t('mp.runFromWolf')
-      : s.settings.kind === 'pack' ? t('mp.pack.hint', { team: t('mp.team.' + (room.mePlayer.team ? 'red' : 'blue')) })
+      : s.settings.kind === 'pack' ? t('mp.pack.hint', { team: t('mp.team.' + (room.mePlayer.team ? 'red' : 'blue')), min: Math.round(packSeconds(s.settings) / 60) })
       : t('mp.round', { n: s.round });
     this.g.hud.center(this.isWolf ? t('mp.youAreWolf') : kindName, sub, s.settings.kind === 'pack' ? 3600 : 2400);
     this.panel.classList.remove('hidden');
@@ -493,6 +495,7 @@ export class Multiplayer {
     this.packView = null;
     this.packSim = null;
     this.wolves = [];
+    this.packLaps = 0;
     this.teams = [];
   }
 
@@ -542,7 +545,7 @@ export class Multiplayer {
     if (!live) return;
     if (room.isHost && (this.bots.size || this.packSim)) this.runBots(dt, hostNow);
     if (this.wolves.length) {
-      if (!room.isHost) coastPack(this.wolves, dt);
+      if (!room.isHost) coastPack(this.wolves, dt, Math.max(0, this.raceTime()));
       this.packView?.update(dt, this.wolves, g.rig.camera.position);
     }
     // send our skier
@@ -573,6 +576,14 @@ export class Multiplayer {
       this.g.audio.bell();
       this.finishWith({ status: 'ok', time: PARK_SECONDS, raw: PARK_SECONDS, penalty: 0, score: g.parkScore });
     }
+    // Wolf Pack clock
+    if (this.kind === 'pack' && this.went && !this.done && rt >= packSeconds(this.info!.settings)) {
+      const secs = packSeconds(this.info!.settings);
+      const n = room.packCaught.get(room.me) ?? 0;
+      this.g.hud.center(t('mp.timeUp'), n ? t('mp.pack.youCaughtN', { n }) : t('mp.pack.neverCaught'), 2500);
+      this.g.audio.bell();
+      this.finishWith({ status: 'ok', time: secs, raw: secs, penalty: 0, score: 0, dist: this.packDist() });
+    }
     if (this.kind === 'park' && g.parkScore !== this.lastScore) {
       this.lastScore = g.parkScore;
       room.sendEvent({ e: 'score', score: g.parkScore });
@@ -590,6 +601,20 @@ export class Multiplayer {
   /** route progress (m) of this player */
   private progress(): number {
     return this.g.mpProgress();
+  }
+
+  /** Wolf Pack: metres skied in all laps */
+  private packDist(): number {
+    const start = this.g.mpCourse(this.info!.settings).startS;
+    return Math.round(this.packLaps + Math.max(0, this.progress() - start));
+  }
+
+  /** Wolf Pack: we reached the bottom; the game puts us back at the top */
+  packLap() {
+    if (!this.info) return;
+    const c = this.g.mpCourse(this.info.settings);
+    this.packLaps += Math.max(0, (c.timing?.finishS ?? 0) - c.startS);
+    this.g.hud.toast(t('mp.pack.lap'), 1800);
   }
 
   private snapshot(hostNow: number): number[] {
@@ -672,15 +697,17 @@ export class Multiplayer {
     }
   }
 
-  /** Wolf Pack: a wolf got us */
+  /** Wolf Pack: a wolf got us. Down we go, the other team gets a point, then up and on */
   private caughtByPack() {
-    if (this.done || !this.room) return;
-    this.caught = true;
+    const room = this.room;
+    if (this.done || !room || this.immune()) return;
     this.g.body.crash('wolf' as CrashReason);
-    this.room.sendEvent({ e: 'caught', by: 'wolf' });
-    this.g.hud.center(t('mp.pack.caught'), '🐺', 2600);
+    // safe for a few seconds: get up and away before the next wolf
+    this.protect(4.5);
+    room.sendEvent({ e: 'caught', by: 'wolf' });
+    const other = room.mePlayer.team ? 'blue' : 'red';
+    this.g.hud.center(t('mp.pack.caught'), t('mp.pack.pointFor', { team: t('mp.team.' + other) }), 2400);
     this.g.audio.growl();
-    this.finishWith({ status: 'caught', time: Infinity, raw: Infinity, penalty: 0, score: 0 });
   }
 
   /** Wolf Pack: we jumped right over a charging wolf */
@@ -735,7 +762,7 @@ export class Multiplayer {
       if (this.packSim && rt > 0) {
         const ev = this.packSim.step(BOT_STEP, list.map((o): PackSkier => ({
           id: o.id, x: o.x, z: o.z, vx: o.vx, vz: o.vz, h: o.h, out: o.out, immune: o.immune, local: o.bot || o.id === room.me,
-        })));
+        })), rt);
         for (const c of ev.caught) {
           if (c.id === room.me) this.caughtByPack();
           else this.bots.get(c.id)?.catchMe('wolf');
@@ -751,6 +778,7 @@ export class Multiplayer {
           others,
           wolf: info.settings.kind === 'tag' && !bot.isWolf ? list.find((o) => o.id === info.wolfId) ?? null : null,
           wolves: charging?.map(({ w, i }) => ({ i, x: w.x, z: w.z, vx: Math.sin(w.yaw) * w.speed, vz: Math.cos(w.yaw) * w.speed, mine: w.target === bot.id })),
+          roamers: this.packSim?.wolves.filter((w) => w.mood === 0 && Math.abs(w.x - bot.body.pos.x) < 45 && Math.abs(w.z - bot.body.pos.z) < 45),
         };
         bot.step(ctx);
         this.botContacts(bot, list);
@@ -883,8 +911,10 @@ export class Multiplayer {
       ...r,
       time: isFinite(r.time) ? r.time : 1e9,
       raw: isFinite(r.raw) ? r.raw : 1e9,
-      topSpeed: this.topSpeed, stars: this.bestStars, caught: 0,
+      topSpeed: this.topSpeed, stars: this.bestStars,
+      caught: this.kind === 'pack' ? this.room.packCaught.get(this.room.me) ?? 0 : 0,
     };
+    if (this.kind === 'pack' && res.dist === undefined) res.dist = this.packDist();
     this.room.sendEvent({ e: 'finish', r: res });
   }
 
@@ -935,7 +965,8 @@ export class Multiplayer {
         if (this.packSim && e.by === 'wolf') this.packSim.release(id);
         if (me) break;
         if (e.by === 'wolf') {
-          this.g.hud.toast(t('mp.pack.wasCaught', { name: this.name(id) }), 2600);
+          const other = (room.player(id)?.team ?? 0) ? 'blue' : 'red';
+          this.g.hud.toast(t('mp.pack.wasCaught', { name: this.name(id), team: t('mp.team.' + other) }), 2600);
           break;
         }
         if (e.by === room.me) {
@@ -1024,8 +1055,10 @@ export class Multiplayer {
       this.panelAt = performance.now();
       this.updatePanel();
     }
-    if (this.kind === 'park' && g.state === 'skiing') {
-      g.hud.setTimer(Math.max(0, PARK_SECONDS - Math.max(0, this.raceTime())));
+    if ((this.kind === 'park' || this.kind === 'pack') && g.state === 'skiing' && this.info) {
+      // on the clock: show the time left
+      const secs = this.kind === 'park' ? PARK_SECONDS : packSeconds(this.info.settings);
+      g.hud.setTimer(Math.max(0, secs - Math.max(0, this.raceTime())));
     }
     const sp = this.spectateId ? this.remotes.get(this.spectateId) : null;
     if (sp && g.state === 'skiing') {
@@ -1160,6 +1193,11 @@ export class Multiplayer {
       if (kind === 'park') {
         key = -score;
         text = score.toLocaleString('en-US');
+      } else if (kind === 'pack') {
+        // fewest times caught on top
+        const n = room.packCaught.get(id) ?? 0;
+        key = n * 1e5 - (res ? 0 : 1) * 1e4;
+        text = res?.status === 'dnf' ? 'DNF' : n ? `🐺 ${n}` : '—';
       } else if (res && res.status === 'ok') {
         key = -1e6 + res.time;
         text = formatTime(res.time);
@@ -1182,15 +1220,14 @@ export class Multiplayer {
     if (this.g.body.draft > 0.25) extra.push(h('div', { class: 'mp-draft' }, `≋ ${t('mp.slipstream')}`));
     if (this.immune() && this.went && !this.done) extra.push(h('div', { class: 'mp-immune' }, `🛡 ${t('mp.protected')}`));
     if (kind === 'pack') {
-      // how each team is doing: still skiing / down safe / caught
+      // the score: a point for every catch on the other team
+      const lost = [0, 1].map((team) => info.order.filter((id) => (room.player(id)?.team ?? 0) === team)
+        .reduce((a, id) => a + (room.packCaught.get(id) ?? 0), 0));
       for (const team of [0, 1] as const) {
-        const ids = info.order.filter((id) => (room.player(id)?.team ?? 0) === team);
-        const caught = ids.filter((id) => room.results.get(id)?.status === 'caught').length;
-        const safe = ids.filter((id) => room.results.get(id)?.status === 'ok').length;
         extra.push(h('div', { class: 'mp-teamline' },
           h('i', { style: { background: jacketCss(TEAM_JACKET[team]) } }),
           h('b', null, t('mp.team.' + (team ? 'red' : 'blue'))),
-          h('span', null, ` ⛷ ${ids.filter((id) => !room.results.has(id)).length} · 🏁 ${safe} · 🐺 ${caught}`)));
+          h('span', { class: 'pts' }, t('mp.pack.points', { n: lost[team ? 0 : 1] }))));
       }
     }
     const key = JSON.stringify([myPos, rows.map((r) => [r.name, r.jc, r.text]), extra.map((e) => e.textContent)]);

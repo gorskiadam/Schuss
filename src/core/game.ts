@@ -130,6 +130,8 @@ export class Game {
   /** online rooms (null until the UI is built) */
   mp: Multiplayer | null = null;
   mpKind: MpKind = 'race';
+  /** the online round's course timing (Wolf Pack laps start a fresh timer on it) */
+  private mpTiming: CourseTiming | null = null;
   private prevPos = new THREE.Vector3();
   private curPos = new THREE.Vector3();
   private renderPos = new THREE.Vector3();
@@ -935,6 +937,7 @@ export class Game {
     const tm = r.def.timing!;
     this.ttRouteId = s.route;
     const startS = course.startS;
+    this.mpTiming = course.timing;
     this.timer = new RunTimer(course.timing!);
     this.medals = { ...tm.medals };
     this.timedRoute = r;
@@ -945,6 +948,23 @@ export class Game {
     put(r, Math.max(2, startS + 1.5 - grid.back - (wolf ? 9 : 0)));
     this.countdown = 1;
     this.runClock = 0;
+  }
+
+  /** Wolf Pack: the bottom of the run sends you back up to the top (the round runs on the clock) */
+  private mpLoopTop() {
+    const r = this.timedRoute;
+    const tm = this.mpTiming;
+    if (!r || !tm) return;
+    const at = tm.startS + 2;
+    const p = r.pointAt(at);
+    const yaw = Math.atan2(p.tx, p.tz);
+    const lateral = (Math.random() - 0.5) * 8;
+    const x = p.x - p.tz * lateral, z = p.z + p.tx * lateral;
+    this.spawn(x, z, yaw, 8);
+    this.setCheckpoint(x, z, yaw, this.world.routes.indexOf(r), at);
+    this.timer = new RunTimer(tm);
+    this.timer.start(this.runClock);
+    this.mp?.protect(3);
   }
 
   /** the line, start, finish, splits and gates of an online round (players and bots use the same) */
@@ -1488,6 +1508,11 @@ export class Game {
       this.hud.center(formatTime(time), isBest ? t('hud.newbest') : t('hud.improve'), 3500);
       this.lifetime.runs++;
       this.saveProfile();
+      return;
+    }
+    if (this.mode === 'mp' && this.mpKind === 'pack') {
+      this.mp?.packLap();
+      this.mpLoopTop();
       return;
     }
     if (this.mode === 'mp') {

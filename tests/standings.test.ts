@@ -42,38 +42,40 @@ describe('teams (Wolf Pack)', () => {
   const pack = (): StartInfo => ({
     round: 1, at: 0, wolfId: '', order: ['a', 'b', 'c', 'd'], settings: { ...DEFAULT_ROOM_SETTINGS('cortina'), kind: 'pack' },
   });
-  const caught = (dist: number): PlayerResult => ({ ...res('caught', Infinity), dist });
+  const run = (caught: number, dist: number): PlayerResult => ({ ...res('ok', 180), caught, dist });
   const teamOf = new Map<string, 0 | 1>([['a', 0], ['b', 0], ['c', 1], ['d', 1]]);
+  const ids = ['a', 'b', 'c', 'd'];
 
-  it('finishers by time first, then the caught by how far they got', () => {
-    const r = new Map([['a', caught(400)], ['b', res('ok', 80)], ['c', caught(900)], ['d', res('ok', 75)]]);
-    const st = computeStandings(pack(), ['a', 'b', 'c', 'd'], r, new Map(), teamOf);
-    expect(st.map((s) => s.id)).toEqual(['d', 'b', 'c', 'a']);
-    expect(st.map((s) => s.team)).toEqual([1, 0, 1, 0]);
+  it('players: fewest times caught first, then who skied furthest; quitters last', () => {
+    const r = new Map([['a', run(2, 5000)], ['b', run(0, 3000)], ['c', run(2, 6000)], ['d', { ...res('dnf', Infinity), dist: 9000 }]]);
+    const st = computeStandings(pack(), ids, r, new Map(), teamOf);
+    expect(st.map((s) => s.id)).toEqual(['b', 'c', 'a', 'd']);
+    expect(st.map((s) => s.team)).toEqual([0, 1, 0, 1]);
   });
 
-  it('the team with more skiers down safe wins', () => {
-    const r = new Map([['a', res('ok', 90)], ['b', res('ok', 95)], ['c', res('ok', 70)], ['d', caught(1200)]]);
-    const tm = computeTeams(computeStandings(pack(), ['a', 'b', 'c', 'd'], r, new Map(), teamOf));
-    expect(tm[0].team).toBe(0);
+  it('every catch is a point for the other team; more points wins', () => {
+    // blue (a, b) were caught 3 times in all, red (c, d) once: red has 3 points, blue 1
+    const r = new Map([['a', run(1, 4000)], ['b', run(2, 4000)], ['c', run(1, 4000)], ['d', run(0, 4000)]]);
+    const tm = computeTeams(computeStandings(pack(), ids, r, new Map(), teamOf));
+    expect(tm[0].team).toBe(1);
+    expect(tm[0].points).toBe(3);
+    expect(tm[1].points).toBe(1);
     expect(tm[0].place).toBe(1);
     expect(tm[1].place).toBe(2);
-    expect(tm[0].finished).toBe(2);
-    expect(tm[1].caught).toBe(1);
+    expect(tm[1].caught).toBe(3);
   });
 
-  it('same number down: the fastest skier decides; everyone caught: who got further', () => {
-    const r = new Map([['a', res('ok', 90)], ['b', caught(100)], ['c', res('ok', 85)], ['d', caught(100)]]);
-    const tm = computeTeams(computeStandings(pack(), ['a', 'b', 'c', 'd'], r, new Map(), teamOf));
+  it('catches seen live count even for someone who left early', () => {
+    const r = new Map([['a', run(0, 4000)], ['c', run(0, 4000)], ['d', run(0, 4000)]]);
+    const live = new Map([['b', 2]]);
+    const tm = computeTeams(computeStandings(pack(), ids, r, new Map(), teamOf, live));
     expect(tm[0].team).toBe(1);
-    const r2 = new Map([['a', caught(300)], ['b', caught(300)], ['c', caught(800)], ['d', caught(100)]]);
-    const tm2 = computeTeams(computeStandings(pack(), ['a', 'b', 'c', 'd'], r2, new Map(), teamOf));
-    expect(tm2[0].team).toBe(1);
+    expect(tm[0].points).toBe(2);
   });
 
-  it('a dead heat is a draw', () => {
-    const r = new Map([['a', caught(300)], ['c', caught(300)]]);
-    const tm = computeTeams(computeStandings(pack(), ['a', 'c'], r, new Map(), teamOf));
+  it('same points is a draw', () => {
+    const r = new Map([['a', run(1, 3000)], ['b', run(0, 3000)], ['c', run(0, 9000)], ['d', run(1, 9000)]]);
+    const tm = computeTeams(computeStandings(pack(), ids, r, new Map(), teamOf));
     expect(tm[0].place).toBe(1);
     expect(tm[1].place).toBe(1);
   });
