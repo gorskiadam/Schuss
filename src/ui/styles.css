@@ -436,3 +436,40 @@ input[type='text'] { background: rgba(255, 255, 255, 0.06); border: 1px solid va
 .mp-table tr.me td { background: rgba(255, 255, 255, 0.06); }
 .mp-series { margin-top: 16px; display: flex; flex-direction: column; gap: 8px; align-items: center; }
 .mp-series-row { display: flex; gap: 18px; flex-wrap: wrap; justify-content: center; }
+
+/* ---- multiplayer: 8 players, bots, kicks, teams ---- */
+.mp-players { max-height: min(52vh, 470px); overflow-y: auto; padding-right: 2px; }
+.mp-players .mp-player { padding: 7px 10px; gap: 10px; grid-template-columns: 16px 1fr auto auto auto; }
+.mp-player.empty { opacity: 1; }
+.mp-player.empty .who small { opacity: 0.6; }
+.mp-player.is-bot { background: rgba(255, 255, 255, 0.035); }
+.badge.bot { background: rgba(255, 255, 255, 0.08); color: #dfe6ea; text-transform: none; letter-spacing: 0; }
+.mp-x { width: 26px; height: 26px; border-radius: 50%; border: 1px solid var(--line-2); background: rgba(0, 0, 0, 0.25); color: #fff; font-size: 13px; line-height: 1; display: grid; place-items: center; padding: 0; }
+.mp-x:hover { border-color: var(--accent); background: rgba(230, 59, 46, 0.35); }
+.mp-x.swap:hover { border-color: #fff; background: rgba(255, 255, 255, 0.18); }
+.mp-bots { display: flex; gap: 4px; grid-column: 3 / span 3; justify-self: end; }
+.mp-bot { width: 30px; height: 28px; border-radius: 8px; border: 1px solid var(--line-2); background: rgba(0, 0, 0, 0.2); font-size: 14px; line-height: 1; padding: 0; transition: transform 0.12s ease, border-color 0.12s ease; }
+.mp-bot:hover { transform: translateY(-1px) scale(1.08); border-color: #fff; background: rgba(255, 255, 255, 0.12); }
+.mp-players.teams { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; align-items: start; }
+@media (max-width: 1000px) { .mp-players.teams { grid-template-columns: 1fr; } }
+.mp-team { display: flex; flex-direction: column; gap: 6px; padding: 8px; border-radius: 14px; background: rgba(0, 0, 0, 0.18); border: 1px solid var(--line-2); min-width: 0; }
+.mp-team.t0 { border-color: rgba(47, 111, 228, 0.55); }
+.mp-team.t1 { border-color: rgba(230, 59, 46, 0.55); }
+.mp-team-head { display: flex; align-items: center; gap: 2px; padding: 2px 4px 4px; font-size: 13px; }
+.mp-team-head small { color: var(--muted); }
+.mp-team .mp-player { grid-template-columns: 14px 1fr auto auto; }
+.mp-team .mp-player .badge { display: none; }
+.mp-team .mp-bots { grid-column: 3 / span 2; }
+.mp-tabs { display: flex; gap: 6px; margin: 0 0 12px; padding: 4px; border-radius: 14px; background: rgba(0, 0, 0, 0.25); border: 1px solid var(--line-2); }
+.mp-tab { flex: 1; padding: 9px 12px; border-radius: 10px; border: 0; background: transparent; color: var(--muted); font-weight: 800; font-size: 14px; letter-spacing: 0.02em; }
+.mp-tab.on { background: #fff; color: #111; }
+.mp-tab:not(.on):not(:disabled):hover { color: #fff; background: rgba(255, 255, 255, 0.08); }
+.mp-teamline { display: flex; align-items: center; gap: 6px; font-size: 12px; margin-top: 4px; white-space: nowrap; }
+.mp-teamline i { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+.mp-teamline span { color: var(--muted); }
+.mp-teams-res { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 4px 0 14px; }
+.mp-team-res { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 10px 14px; border-radius: 12px; background: rgba(255, 255, 255, 0.06); border: 1px solid var(--line-2); }
+.mp-team-res.win { border-color: #f2c230; background: rgba(242, 194, 48, 0.12); }
+.mp-team-res span { color: var(--muted); font-size: 13px; }
+.mp-bot.boss { background: rgba(255, 255, 255, 0.55); border-color: rgba(255, 255, 255, 0.7); }
+.mp-bot.boss:hover { background: rgba(255, 255, 255, 0.8); }

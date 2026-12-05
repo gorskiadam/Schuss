@@ -6,7 +6,7 @@ import type { Heightfield } from './heightfield';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 
 type Kind = 'fox' | 'wolf';
-type Mood = 'hidden' | 'approach' | 'greet' | 'chase' | 'leave';
+export type Mood = 'hidden' | 'approach' | 'greet' | 'chase' | 'leave';
 
 export type WildlifeEvent =
   | { type: 'fox-greet' }
@@ -45,7 +45,7 @@ const M = (x: number, y: number, z: number, rx = 0, ry = 0, rz = 0, sx = 1, sy =
     new THREE.Vector3(sx, sy, sz),
   );
 
-class Animal {
+export class Animal {
   readonly kind: Kind;
   readonly root = new THREE.Group();
   private bodyG = new THREE.Group();
@@ -63,13 +63,14 @@ class Animal {
   readonly topSpeed: number;
   private legLen: number;
 
-  constructor(kind: Kind) {
+  /** coat: optional fur colours and size (the Wolf Pack's grey timber wolves stand out on the snow) */
+  constructor(kind: Kind, coat?: { fur: number; shade: number; size?: number }) {
     this.kind = kind;
     const wolf = kind === 'wolf';
-    const s = wolf ? 1 : 0.62;
+    const s = (wolf ? 1 : 0.62) * (coat?.size ?? 1);
     this.topSpeed = wolf ? 13 : 10;
-    const fur = wolf ? 0xe9edf0 : 0xfafaf7;
-    const furShade = wolf ? 0xc5ccd3 : 0xe8e6df;
+    const fur = coat?.fur ?? (wolf ? 0xe9edf0 : 0xfafaf7);
+    const furShade = coat?.shade ?? (wolf ? 0xc5ccd3 : 0xe8e6df);
     const dark = 0x1a1c1f;
     const mat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9 });
     const L = 0.95 * s; // body length

@@ -63,21 +63,30 @@ Every resort also has a Snow Park and the two-chairlift loop. Layouts are styliz
 - **Jump judge**: every real jump gets 1–3 stars for air, height, tricks and landing; a wipeout gets a single red star.
 - **Skier**: choose Slim racer, Classic or Big puffy coat on the title screen.
 - **Photo Mode**: free camera, depth of field, time-of-day and weather controls, PNG export.
-- **Race a Friend (online, 2–4 players)**: see below.
+- **Race a Friend (online, up to 8 players, with bots)**: see below.
 
 ## Multiplayer
 
 **Race a Friend** on the title screen. One player types a name and clicks **Create room**, which gives a 4-letter code and a **Copy invite link** button. The others open the link, or enter the code and click **Join**.
 
 - **Lobby**: the host picks the mode, resort, run, weather, time of day, contact on/off, E bursts (∞ / 3 / 5 / 10 / off), your own best-time ghost, and single race or best of 3 / 5. Everyone picks their own skier and jacket colour. The round starts with a 3-2-1 once everyone presses **Ready**. When the host switches resort, every player's game reloads into it and rejoins the room by itself.
-- **Modes**: **Race** (same start line, same gates, missed gates cost 5 s, first to the finish wins), **Snow Park battle** (90 s, most trick points wins), **Wolf tag** (one player is the white wolf, starts 1.5 s late and has to touch the others before they reach the finish; the role rotates every round).
+- **Up to 8 players** in every mode. Free slots show four bot buttons; the host clicks one and a bot takes the seat:
+  - 🟢 **Easy**: takes it easy, brakes into turns, wanders.
+  - 🟡 **Normal**: skis like a regular player.
+  - 🔴 **Hard**: fast and clean, but beatable.
+  - ⚫ **Boss**: normal-sized skier, almost perfect lines, tucks, E bursts and tricks. Beatable by a pro.
+
+  Bots use the same physics as players. They race, do tricks in the park and play wolf tag (as runner or wolf). They are simulated on the host's computer. If a human joins a full room, a bot gives up its seat. The host can remove any player or bot with **✕**; a removed player can't rejoin that room.
+- **Tabs**: **Free for all** (everyone for themselves, up to 8) or **Teams** (Blue vs Red, up to 4 per side: 4v4, 2v2, 2 players vs 2 bots, and so on). The host moves players between teams with **⇄**. Team members wear the team colour.
+- **Free-for-all modes**: **Race** (same start line, same gates, missed gates cost 5 s, first to the finish wins), **Snow Park battle** (90 s, most trick points wins), **Wolf tag** (one player is the white wolf, starts 1.5 s late and has to touch the others before they reach the finish; the role rotates every round).
+- **Team mode: Wolf Pack**. The run is lined with wolves (host picks 25 / 50 / 80; 50 by default), spread out along both sides so there is room to get away. A wolf charges when you ski past. **Jump over it** and it can't catch you. If it reaches you, you're caught and out of the round. The team with more players down safe wins; ties go to the fastest time, then to the furthest distance.
 - **In the race**: opponents' skiers move smoothly (prediction plus error smoothing, not frame-by-frame snapping) and show every flip, grab, tuck and wipeout. Name tags show the live time gap; off-screen players get an edge arrow. A panel shows your position, the standings, E bursts left and slipstream. Splits compare you with your opponents.
 - **Contact**: a light side bump shoves you apart. Getting hit much faster, or someone landing on you from a jump, wipes you out. Each player's own computer decides their own wipeout, so it's fair despite lag. You can't be hit for 3 s after a respawn or getting up. Tucking right behind someone puts you in their **slipstream** (up to 40% less air drag).
 - **Everything else still works**: backflips and front flips, spins, grabs, mega jumps over the nets, forest shortcuts, the wolf in the woods, E speed bursts.
-- **After the finish** the camera follows whoever is still racing. Others get 45 s after the first finisher. The results card shows times, gaps, medals, top speed and best jump, plus **Rematch** (starts when everyone presses it) and **Back to lobby** (host).
+- **After the finish** the camera follows whoever is still racing. Others get 45 s after the first finisher (90 s in Wolf Pack). The results card shows times, gaps, medals, top speed and best jump (and team totals in team modes), plus **Rematch** (starts when everyone presses it) and **Back to lobby** (host).
 - `1`–`4` send emotes (GG, 😂, Catch me!, 👋). Pausing doesn't stop an online race. Map and photo mode are off during one.
 
-How it connects: peer-to-peer WebRTC data channels via [PeerJS](https://peerjs.com). The free public PeerJS server only introduces the players, then the host's browser relays positions (30 per second) to everyone. No game server and nothing to deploy. Some school or office networks block WebRTC; home networks and phone hotspots work.
+How it connects: peer-to-peer WebRTC data channels via [PeerJS](https://peerjs.com). The free public PeerJS server only introduces the players, then the host's browser relays positions (30 per second) to everyone. No game server and nothing to deploy. Home networks usually work. Some school, office or mobile (hotspot / carrier) networks block peer-to-peer WebRTC; if a friend can't connect, try a different network.
 
 Testing locally without the internet: open `http://localhost:5173/?net=local` in two tabs of the same browser (the second one with `&room=CODE`). Rooms then run over `BroadcastChannel`.
 
@@ -164,7 +173,7 @@ See [PLAN.md](PLAN.md) for the module map and phase checklist. In short:
 - `src/lifts/`: cable loop, towers, detachable stations, chair timing, boarding/riding/skipping
 - `src/modes/`: split / gate / finish timing, daily-challenge seeding
 - `src/ui/`: HUD, lift HUD, Shortcut Board, trail map, menus, i18n (EN / PL / IT)
-- `src/net/`: multiplayer (PeerJS / BroadcastChannel transports, room state and clock sync, remote skiers, race controller)
+- `src/net/`: multiplayer (PeerJS / BroadcastChannel transports, room state and clock sync, remote skiers, race controller, bot drivers, Wolf Pack simulation)
 - `src/audio/`: procedural Web Audio (wind, scrape, landings, gate clacks, lift clunks, bell, birds, rifugio chatter, generative ambient soundtrack)
 
 ## Saved data

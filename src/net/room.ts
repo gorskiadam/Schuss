@@ -2,13 +2,29 @@
 import { createTransport, type NetMsg, type DroppableTransport } from './transport';
 import type { WeatherId } from '../data/course';
 
-export type MpKind = 'race' | 'park' | 'tag';
+/** race / park / tag are free-for-all; pack (Wolf Pack) is the first teams mode */
+export type MpKind = 'race' | 'park' | 'tag' | 'pack';
+export type BotTier = 'easy' | 'normal' | 'hard' | 'boss';
+export const BOT_TIERS: BotTier[] = ['easy', 'normal', 'hard', 'boss'];
+/** jacket index per bot tier: green, yellow, red, black */
+export const BOT_JACKET: Record<BotTier, number> = { easy: 2, normal: 3, hard: 0, boss: 7 };
+const BOT_NAMES: Record<BotTier, string[]> = {
+  easy: ['Bruno', 'Lotte', 'Pepe', 'Mila'],
+  normal: ['Anja', 'Tomek', 'Giulia', 'Felix'],
+  hard: ['Marco', 'Kasia', 'Lukas', 'Elsa'],
+  boss: ['The Boss'],
+};
+export const isTeamKind = (k: MpKind) => k === 'pack';
 export type TimeOfDay = 'morning' | 'noon' | 'afternoon' | 'sunset';
 export type MpRoute = 'olimpia' | 'red' | 'blue';
 export type Build = 'slim' | 'classic' | 'big';
 
 export const TIME_MINUTES: Record<TimeOfDay, number> = { morning: 9 * 60 + 30, noon: 12 * 60, afternoon: 15 * 60, sunset: 16 * 60 + 45 };
-export const MAX_PLAYERS = 4;
+export const MAX_PLAYERS = 8;
+export const TEAM_MAX = 4;
+export const TEAM_NAMES = ['blue', 'red'] as const;
+/** jacket colour index per team (blue, red) */
+export const TEAM_JACKET = [1, 0] as const;
 /** Snow Park battle length (s) */
 export const PARK_SECONDS = 90;
 /** how long the others get after the first finisher before they're DNF (s) */
@@ -27,6 +43,8 @@ export interface RoomSettings {
   boost: number;
   ghosts: boolean;
   series: 1 | 3 | 5;
+  /** Wolf Pack: wolves on the run */
+  wolves: number;
 }
 
 export interface Player {
@@ -40,6 +58,10 @@ export interface Player {
   ping: number;
   online: boolean;
   wins: number;
+  /** computer player (simulated on the host) */
+  bot?: BotTier;
+  /** team in team modes: 0 = blue, 1 = red */
+  team: 0 | 1;
 }
 
 export interface RoomState {
@@ -72,12 +94,25 @@ export interface PlayerResult {
   topSpeed: number;
   stars: number;
   caught: number;
+  /** metres down the run when it ended (caught skiers are ranked by how far they got) */
+  dist?: number;
 }
 
 export interface Standing extends PlayerResult {
   id: string;
   place: number;
   wolf: boolean;
+  team: 0 | 1;
+}
+
+export interface TeamResult {
+  team: 0 | 1;
+  place: number;
+  finished: number;
+  caught: number;
+  members: number;
+  best: number;
+  dist: number;
 }
 
 export type MpEvent =
@@ -139,7 +174,7 @@ export function clearSession() {
 }
 
 export const DEFAULT_ROOM_SETTINGS = (resort: string): RoomSettings => ({
-  resort, route: 'olimpia', kind: 'race', weather: 'bluebird', time: 'noon', collisions: true, boost: -1, ghosts: false, series: 1,
+  resort, route: 'olimpia', kind: 'race', weather: 'bluebird', time: 'noon', collisions: true, boost: -1, ghosts: false, series: 1, wolves: 50,
 });
 
 export class Room {
@@ -171,12 +206,17 @@ export class Room {
   splits = new Map<string, number[]>();
   standings: Standing[] = [];
   private firstResultAt = 0;
+  /** players the host removed: they can't come back to this room */
+  private kicked = new Set<string>();
+  teams: TeamResult[] = [];
 
   onState: () => void = () => {};
   onStart: (s: StartInfo) => void = () => {};
   onSnap: (id: string, d: number[]) => void = () => {};
+  /** Wolf Pack: the host's wolves */
+  onPack: (d: number[]) => void = () => {};
   onEvent: (id: string, e: MpEvent) => void = () => {};
-  onOver: (st: Standing[]) => void = () => {};
+  onOver: (st: Standing[], teams: TeamResult[]) => void = () => {};
   onStatus: () => void = () => {};
 
   constructor(code: string, isHost: boolean, profile: Profile) {
@@ -194,12 +234,12 @@ export class Room {
         /* ignore */
       }
     }
-    const meP: Player = { ...profile, ready: false, ping: 0, online: true, wins: 0 };
+    const meP: Player = { ...profile, ready: false, ping: 0, online: true, wins: 0, team: 0 };
     this.state = {
       code,
       hostId: isHost ? profile.id : '',
       phase: 'lobby',
-      settings: restored?.settings ?? DEFAULT_ROOM_SETTINGS(profile.resort),
+      settings: { ...DEFAULT_ROOM_SETTINGS(profile.resort), ...(restored?.settings ?? {}) },
       players: [meP],
       round: restored?.round ?? 0,
       wolfId: '',
@@ -208,12 +248,18 @@ export class Room {
     if (restored?.players) {
       // keep the other players (they reconnect after a resort reload) and everybody's series wins
       const old = restored.players.find((p) => p.id === profile.id);
-      if (old) meP.wins = old.wins;
+      if (old) {
+        meP.wins = old.wins;
+        meP.team = old.team ?? 0;
+      }
       for (const p of restored.players) {
-        if (p.id !== profile.id) {
-          this.state.players.push({ ...p, online: false, ready: false });
-          this.offlineSince.set(p.id, performance.now());
+        if (p.id === profile.id) continue;
+        if (p.bot) {
+          this.state.players.push({ ...p, online: true, ready: true, resort: this.state.settings.resort });
+          continue;
         }
+        this.state.players.push({ ...p, online: false, ready: false });
+        this.offlineSince.set(p.id, performance.now());
       }
     }
     sessionStorage.setItem(SESSION, JSON.stringify({ code, host: isHost } satisfies SavedSession));
@@ -297,14 +343,24 @@ export class Room {
     switch (m.k) {
       case 'hello': {
         const p = m.p as Profile;
+        if (this.kicked.has(p.id)) {
+          this.send(link, { k: 'kicked' });
+          setTimeout(() => this.net.drop(link), 300);
+          return;
+        }
         let pl = this.player(p.id);
         if (!pl) {
+          if (this.state.players.length >= MAX_PLAYERS) {
+            // a bot gives up its seat for a real player
+            const bot = [...this.state.players].reverse().find((x) => x.bot);
+            if (bot) this.state.players.splice(this.state.players.indexOf(bot), 1);
+          }
           if (this.state.players.length >= MAX_PLAYERS) {
             this.send(link, { k: 'full' });
             setTimeout(() => this.net.drop(link), 300);
             return;
           }
-          pl = { ...p, ready: false, ping: 0, online: true, wins: 0 };
+          pl = { ...p, ready: false, ping: 0, online: true, wins: 0, team: this.openTeam() };
           this.state.players.push(pl);
         }
         Object.assign(pl, { name: p.name, build: p.build, jacket: p.jacket, resort: p.resort, online: true });
@@ -374,6 +430,9 @@ export class Room {
       case 'start':
         this.beginRace(m.s as StartInfo);
         break;
+      case 'pk':
+        this.onPack(m.d as number[]);
+        break;
       case 'snap':
         if (m.id !== this.me) this.onSnap(String(m.id), m.d as number[]);
         break;
@@ -382,7 +441,12 @@ export class Room {
         break;
       case 'over':
         this.standings = m.st as Standing[];
-        this.onOver(this.standings);
+        this.teams = (m.tm as TeamResult[]) ?? [];
+        this.onOver(this.standings, this.teams);
+        break;
+      case 'kicked':
+        this.problem = 'kicked';
+        this.onStatus();
         break;
       case 'full':
         this.problem = 'full';
@@ -413,6 +477,13 @@ export class Room {
     for (const [l, t] of this.heard) if (now - t > 7000) this.net.drop(l);
     if (!this.isHost) return;
     // forget players who didn't come back
+    for (const p of this.state.players) {
+      if (p.bot) {
+        p.online = true;
+        p.ready = true;
+        p.resort = this.state.settings.resort;
+      }
+    }
     for (const [id, t] of this.offlineSince) {
       if (now - t > (this.state.phase === 'lobby' ? 45000 : 20000)) this.removePlayer(id);
     }
@@ -427,6 +498,61 @@ export class Room {
       this.state.players.splice(i, 1);
       this.broadcastState();
     }
+  }
+
+  // ------------------------------------------------------------ host: bots, kicks, teams
+  /** the team with room for one more (the smaller one) */
+  private openTeam(): 0 | 1 {
+    const n = [0, 0];
+    for (const p of this.state.players) n[p.team ?? 0]++;
+    return n[1] < n[0] ? 1 : 0;
+  }
+
+  teamCount(team: 0 | 1) {
+    return this.state.players.filter((p) => (p.team ?? 0) === team).length;
+  }
+
+  /** host: add a computer player (team: for team modes) */
+  addBot(tier: BotTier, team?: 0 | 1) {
+    if (!this.isHost || this.state.players.length >= MAX_PLAYERS) return;
+    const t = team ?? this.openTeam();
+    if (isTeamKind(this.state.settings.kind) && this.teamCount(t) >= TEAM_MAX) return;
+    const used = new Set(this.state.players.map((p) => p.name));
+    const name = BOT_NAMES[tier].find((n) => !used.has(n)) ?? `${BOT_NAMES[tier][0]} ${this.state.players.length + 1}`;
+    this.state.players.push({
+      id: 'bot-' + Math.random().toString(36).slice(2, 8), name, build: 'classic', jacket: BOT_JACKET[tier], ready: true,
+      resort: this.state.settings.resort, ping: 0, online: true, wins: 0, bot: tier, team: t,
+    });
+    this.broadcastState();
+  }
+
+  /** host: remove a bot, or kick a player out of the room */
+  kick(id: string) {
+    if (!this.isHost || id === this.me) return;
+    const p = this.player(id);
+    if (!p) return;
+    if (!p.bot) {
+      this.kicked.add(id);
+      for (const [l, pid] of this.linkPlayer) {
+        if (pid === id) {
+          this.send(l, { k: 'kicked' });
+          setTimeout(() => this.net.drop(l), 300);
+        }
+      }
+    }
+    this.offlineSince.delete(id);
+    this.state.players.splice(this.state.players.indexOf(p), 1);
+    this.broadcastState();
+  }
+
+  /** host: move a player to the other team */
+  setTeam(id: string, team: 0 | 1) {
+    if (!this.isHost) return;
+    const p = this.player(id);
+    if (!p || p.team === team || this.teamCount(team) >= TEAM_MAX) return;
+    p.team = team;
+    if (!p.bot) p.ready = false;
+    this.broadcastState();
   }
 
   // ------------------------------------------------------------ lobby actions
@@ -455,7 +581,20 @@ export class Room {
     if (!this.isHost) return;
     Object.assign(this.state.settings, s);
     // changing what we race un-readies everybody
-    for (const p of this.state.players) p.ready = false;
+    for (const p of this.state.players) {
+      p.ready = !!p.bot;
+      if (p.bot) p.resort = this.state.settings.resort;
+    }
+    // switching to teams: split the room into two even sides (max 4 each)
+    if (s.kind && isTeamKind(s.kind)) {
+      const n = [0, 0];
+      for (const p of this.state.players) {
+        let t = p.team ?? 0;
+        if (n[t] >= TEAM_MAX) t = t === 0 ? 1 : 0;
+        p.team = t;
+        n[t]++;
+      }
+    }
     this.broadcastState();
   }
 
@@ -464,7 +603,7 @@ export class Room {
     if (!this.isHost) return;
     this.state.phase = 'lobby';
     this.start = null;
-    for (const p of this.state.players) p.ready = false;
+    for (const p of this.state.players) p.ready = !!p.bot;
     this.broadcastState();
   }
 
@@ -482,7 +621,9 @@ export class Room {
   /** everyone online is ready (at least 2 players, all on the right resort) */
   allReady(): boolean {
     const ps = this.state.players;
-    return ps.length >= 2 && ps.every((p) => p.online && p.ready && p.resort === this.state.settings.resort);
+    if (ps.length < 2 || !ps.some((p) => !p.bot)) return false;
+    if (isTeamKind(this.state.settings.kind) && (this.teamCount(0) < 1 || this.teamCount(1) < 1)) return false;
+    return ps.every((p) => p.bot || (p.online && p.ready && p.resort === this.state.settings.resort));
   }
 
   private hostAutoStart() {
@@ -496,7 +637,7 @@ export class Room {
     const order = st.players.map((p) => p.id);
     st.wolfId = st.settings.kind === 'tag' ? order[(st.round - 1) % order.length] : '';
     st.phase = 'race';
-    for (const p of st.players) p.ready = false;
+    for (const p of st.players) p.ready = !!p.bot;
     const info: StartInfo = { round: st.round, at: this.now() + 5200, wolfId: st.wolfId, order, settings: { ...st.settings } };
     this.broadcastState();
     this.broadcast({ k: 'start', s: info });
@@ -525,11 +666,27 @@ export class Room {
     this.handleEvent(this.me, e);
   }
 
+  /** host: the Wolf Pack wolves */
+  sendPack(d: number[]) {
+    if (this.isHost) this.broadcast({ k: 'pk', d });
+  }
+
+  /** host: a bot's snapshot / event, sent as if the bot were a player */
+  sendSnapAs(id: string, d: number[]) {
+    if (this.isHost) this.broadcast({ k: 'snap', id, d });
+  }
+
+  sendEventAs(id: string, e: MpEvent) {
+    if (!this.isHost) return;
+    this.broadcast({ k: 'ev', id, e });
+    this.handleEvent(id, e);
+  }
+
   private handleEvent(id: string, e: MpEvent) {
     if (e.e === 'finish') {
       if (!this.results.has(id)) {
         this.results.set(id, e.r);
-        if (!this.firstResultAt) this.firstResultAt = performance.now();
+        if (!this.firstResultAt && e.r.status === 'ok') this.firstResultAt = performance.now();
       }
     } else if (e.e === 'score') this.scores.set(id, e.score);
     else if (e.e === 'split') {
@@ -554,30 +711,41 @@ export class Room {
       const runners = online.filter((p) => p.id !== s.wolfId);
       const counted = s.settings.kind === 'tag' ? runners : online;
       over = counted.every((p) => this.results.has(p.id));
-      if (this.firstResultAt && performance.now() - this.firstResultAt > FINISH_GRACE * 1000) over = true;
+      // Wolf Pack runs are long and full of stops: more time for the rest
+      const grace = s.settings.kind === 'pack' ? FINISH_GRACE * 2 : FINISH_GRACE;
+      if (this.firstResultAt && performance.now() - this.firstResultAt > grace * 1000) over = true;
     }
     // nobody left to race against, or the race is taking forever
     if (online.length < 1 || now > s.at + 8 * 60 * 1000) over = true;
     if (!over) return;
-    const standings = this.computeStandings(s, racers.map((p) => p.id));
+    const teamOf = new Map(racers.map((p) => [p.id, (p.team ?? 0) as 0 | 1]));
+    const standings = this.computeStandings(s, racers.map((p) => p.id), teamOf);
+    const teams = isTeamKind(s.settings.kind) ? computeTeams(standings) : [];
     this.standings = standings;
-    const win = standings[0];
-    if (win && (win.status === 'ok' || s.settings.kind === 'park' || win.wolf)) {
-      const p = this.player(win.id);
-      if (p) {
-        p.wins++;
-        if (st.settings.series > 1 && p.wins >= Math.ceil(st.settings.series / 2)) st.seriesWinner = p.id;
-      }
+    this.teams = teams;
+    const need = Math.ceil(st.settings.series / 2);
+    const award = (id: string) => {
+      const p = this.player(id);
+      if (!p) return;
+      p.wins++;
+      if (st.settings.series > 1 && p.wins >= need) st.seriesWinner = p.id;
+    };
+    if (teams.length) {
+      // the whole winning team scores (no point for a draw)
+      if (teams[0] && teams[1] && teams[0].place !== teams[1].place) for (const r of standings) if (r.team === teams[0].team) award(r.id);
+    } else {
+      const win = standings[0];
+      if (win && (win.status === 'ok' || s.settings.kind === 'park' || win.wolf)) award(win.id);
     }
     st.phase = 'results';
-    for (const p of st.players) p.ready = false;
+    for (const p of st.players) p.ready = !!p.bot;
     this.broadcastState();
-    this.broadcast({ k: 'over', st: standings });
-    this.onOver(standings);
+    this.broadcast({ k: 'over', st: standings, tm: teams });
+    this.onOver(standings, teams);
   }
 
-  computeStandings(s: StartInfo, ids: string[]): Standing[] {
-    return computeStandings(s, ids, this.results, this.scores);
+  computeStandings(s: StartInfo, ids: string[], teamOf = new Map<string, 0 | 1>()): Standing[] {
+    return computeStandings(s, ids, this.results, this.scores, teamOf);
   }
 
   /** leave the room (host: closes it for everyone) */
@@ -607,14 +775,19 @@ function pick(p: Partial<Profile>): Partial<Profile> {
 }
 
 /** final order of a round (pure, unit tested) */
-export function computeStandings(s: StartInfo, ids: string[], results: Map<string, PlayerResult>, scores: Map<string, number>): Standing[] {
+export function computeStandings(s: StartInfo, ids: string[], results: Map<string, PlayerResult>, scores: Map<string, number>,
+  teamOf: Map<string, 0 | 1> = new Map()): Standing[] {
   const dnf: PlayerResult = { status: 'dnf', time: Infinity, raw: Infinity, penalty: 0, score: 0, topSpeed: 0, stars: 0, caught: 0 };
   const rows: Standing[] = ids.map((id) => {
     const r = results.get(id) ?? { ...dnf, score: scores.get(id) ?? 0 };
-    return { ...r, id, place: 0, wolf: id === s.wolfId };
+    return { ...r, id, place: 0, wolf: id === s.wolfId, team: teamOf.get(id) ?? 0 };
   });
   const kind = s.settings.kind;
-  if (kind === 'park') {
+  if (kind === 'pack') {
+    // finishers by time, then the caught by how far they got
+    const key = (r: Standing) => (r.status === 'ok' ? r.time : r.status === 'caught' ? 1e6 - (r.dist ?? 0) : 2e6);
+    rows.sort((a, b) => key(a) - key(b));
+  } else if (kind === 'park') {
     rows.sort((a, b) => b.score - a.score);
   } else if (kind === 'tag') {
     const wolf = rows.find((r) => r.wolf);
@@ -631,4 +804,22 @@ export function computeStandings(s: StartInfo, ids: string[], results: Map<strin
   }
   rows.forEach((r, i) => (r.place = i + 1));
   return rows;
+}
+
+/** Wolf Pack: the team with more skiers down wins; tie: the faster best time, then who got further */
+export function computeTeams(rows: Standing[]): TeamResult[] {
+  const teams: TeamResult[] = ([0, 1] as const).map((team) => {
+    const m = rows.filter((r) => r.team === team);
+    const ok = m.filter((r) => r.status === 'ok');
+    return {
+      team, place: 0, members: m.length, finished: ok.length, caught: m.filter((r) => r.status === 'caught').length,
+      best: ok.length ? Math.min(...ok.map((r) => r.time)) : Infinity,
+      dist: m.reduce((a, r) => a + (r.status === 'ok' ? 1e5 : r.dist ?? 0), 0),
+    };
+  });
+  const cmp = (a: TeamResult, b: TeamResult) => b.finished - a.finished || a.best - b.best || b.dist - a.dist;
+  teams.sort(cmp);
+  teams[0].place = 1;
+  teams[1].place = cmp(teams[0], teams[1]) === 0 ? 1 : 2;
+  return teams;
 }

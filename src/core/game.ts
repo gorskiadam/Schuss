@@ -1,4 +1,5 @@
 // Game orchestrator: state machine (Title -> Skiing <-> Boarding / Lift -> Summary / Results), modes, overlays.
+import { jumpStars, trickPoints } from '../modes/judge';
 import * as THREE from 'three';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
@@ -36,8 +37,9 @@ import { t, setLang } from '../ui/i18n';
 import { h } from '../ui/dom';
 import { DAY, LIFTS, LANDMARKS, ROUTES, RESORT, altShift, resortKey, type WeatherId } from '../data/course';
 import { Multiplayer } from '../net/mp';
-import { TIME_MINUTES, type StartInfo, type MpKind } from '../net/room';
+import { TIME_MINUTES, type StartInfo, type MpKind, type RoomSettings } from '../net/room';
 import { colorsFor } from '../net/remote';
+import { gridSlot } from '../net/bots';
 
 type State = 'title' | 'skiing' | 'boarding' | 'lift' | 'summary' | 'results';
 type Mode = 'none' | 'free' | 'tt' | 'daily' | 'school' | 'park' | 'mp';
@@ -330,12 +332,14 @@ export class Game {
 
   /** swap the player's body type (Slim / Classic / Big) */
   private lookKey = '';
-  setBuild(b: SkierBuild, wolf = false) {
-    const key = `${b}|${this.settings.jacket ?? 0}|${wolf}`;
+  /** jacket: a team colour overrides the player's own (team modes) */
+  setBuild(b: SkierBuild, wolf = false, jacket?: number) {
+    const j = jacket ?? this.settings.jacket ?? 0;
+    const key = `${b}|${j}|${wolf}`;
     if (key === this.lookKey && this.model) return;
     this.lookKey = key;
     const old = this.model;
-    const m = new SkierModel(this.settings.jacket || wolf ? colorsFor(this.settings.jacket ?? 0, wolf) : PLAYER_COLORS, { build: b });
+    const m = new SkierModel(j || wolf ? colorsFor(j, wolf) : PLAYER_COLORS, { build: b });
     if (old) {
       m.root.position.copy(old.root.position);
       m.root.quaternion.copy(old.root.quaternion);
@@ -683,6 +687,8 @@ export class Game {
   }
 
   private updateWildlife(dt: number) {
+    // Wolf Pack has its own wolves
+    this.wildlife.enabled = !(this.mode === 'mp' && this.mpKind === 'pack');
     const b = this.body;
     const hf = this.world.hf;
     const onPiste = this.curRoute >= 0 && hf.pisteAt(b.pos.x, b.pos.z) > 0.35;
@@ -907,7 +913,9 @@ export class Game {
     this.dayStats = emptyDay();
     this.setConditions(s.weather, TIME_MINUTES[s.time]);
     const n = Math.max(1, info.order.length);
-    const lateral = (slot - (n - 1) / 2) * 3.6;
+    // start grid: rows of four, the second row a few metres back
+    const grid = gridSlot(slot, n);
+    const lateral = grid.lateral;
     const put = (r: Route, at: number) => {
       const p = r.pointAt(at);
       const yaw = Math.atan2(p.tx, p.tz);
@@ -918,30 +926,45 @@ export class Game {
     this.parkScore = 0;
     if (s.kind === 'park') {
       this.parkBest = (store.bests()[resortKey('park.score')]?.time as number | undefined) ?? 0;
-      put(this.routeById('park'), 8);
+      put(this.routeById('park'), Math.max(2, 8 - grid.back));
       this.countdown = 1;
       return;
     }
-    const r = this.routeById(s.route);
+    const course = this.mpCourse(s);
+    const r = course.route;
     const tm = r.def.timing!;
     this.ttRouteId = s.route;
-    const startS = tm.start * r.length;
-    const finishS = tm.finish * r.length;
-    this.timer = new RunTimer({
-      startS,
-      finishS,
-      splits: tm.splits.map((f) => f * r.length).filter((x) => x > startS + 30 && x < finishS - 20),
-      gates: r.gates.filter((g) => g.s > startS + 20).map((g) => ({ s: g.s, offset: g.offset, width: g.width })),
-    });
+    const startS = course.startS;
+    this.timer = new RunTimer(course.timing!);
     this.medals = { ...tm.medals };
     this.timedRoute = r;
     const key = this.bestKey();
     this.bestRecord = store.bests()[key] ?? null;
     this.ghostFrames = s.ghosts ? store.ghost(key) : null;
     this.ghostRec.reset();
-    put(r, Math.max(2, startS + 1.5 - (wolf ? 9 : 0)));
+    put(r, Math.max(2, startS + 1.5 - grid.back - (wolf ? 9 : 0)));
     this.countdown = 1;
     this.runClock = 0;
+  }
+
+  /** the line, start, finish, splits and gates of an online round (players and bots use the same) */
+  mpCourse(s: RoomSettings): { route: Route; startS: number; timing: CourseTiming | null } {
+    if (s.kind === 'park') return { route: this.routeById('park'), startS: 8, timing: null };
+    const r = this.routeById(s.route);
+    const tm = r.def.timing!;
+    const startS = tm.start * r.length;
+    const finishS = tm.finish * r.length;
+    return {
+      route: r,
+      startS,
+      timing: {
+        startS,
+        finishS,
+        splits: tm.splits.map((f) => f * r.length).filter((x) => x > startS + 30 && x < finishS - 20),
+        // Wolf Pack: no gates, just get down alive
+        gates: s.kind === 'pack' ? [] : r.gates.filter((g) => g.s > startS + 20).map((g) => ({ s: g.s, offset: g.offset, width: g.width })),
+      },
+    };
   }
 
   /** the round is over: hand the screen to the results card */
@@ -1470,7 +1493,8 @@ export class Game {
     if (this.mode === 'mp') {
       const key = this.bestKey();
       const prev = store.bests()[key];
-      if (!prev || time < prev.time) {
+      // only a real race (with gates) counts as a best time on the run
+      if (this.mpKind === 'race' && (!prev || time < prev.time)) {
         const all = store.bests();
         all[key] = { time, splits: [...(this.timer?.splitTimes ?? [])], date: todayKey() };
         store.saveBests(all);
@@ -1561,7 +1585,7 @@ export class Game {
       } else if (e.type === 'crash') {
         this.audio.tumble();
         if (e.jump) this.judgeJump(e.jump, true);
-        if (e.reason !== 'player' && !(this.mode === 'mp' && e.reason === 'wolf' && this.mpKind === 'tag')) {
+        if (e.reason !== 'player' && !(this.mode === 'mp' && e.reason === 'wolf' && (this.mpKind === 'tag' || this.mpKind === 'pack'))) {
           this.hud.center(e.reason === 'wolf' ? t('wolf.caught') : t('hud.crash'), '', 1600);
         }
         this.dayStats.crashes++;
@@ -1665,18 +1689,12 @@ export class Game {
       this.audio.splitChime(false);
       return;
     }
-    // style: air + height + distance, tricks on top, then landing quality
-    let score = j.airTime * 1.1 + j.height * 0.22 + j.distance * 0.015;
-    score += Math.floor(spinDeg / 170) * 0.7 + Math.abs(j.flips) * 1.1 + (j.grab > 0.25 ? 0.5 : 0);
-    let stars = score < 1.2 ? 1 : score < 2.3 ? 2 : 3;
-    if (j.impact > 9) stars--;
-    if (j.misalign > 0.45 || j.pitchError > 0.35) stars--;
-    stars = Math.max(1, Math.min(3, stars));
+    const stars = jumpStars(j);
     const label = t(stars === 3 ? 'judge.3' : stars === 2 ? 'judge.2' : 'judge.1');
     let pts = 0;
     this.mp?.noteStars(stars);
     if (this.parkish() && !(this.mode === 'mp' && this.mp?.done)) {
-      pts = Math.round((j.airTime * 120 + j.height * 30 + Math.floor(spinDeg / 170) * 250 + Math.abs(j.flips) * 600 + (j.grab > 0.25 ? 150 : 0) + (j.switchLanding ? 100 : 0)) * (0.5 + stars * 0.5));
+      pts = trickPoints(j, stars);
       this.parkScore += pts;
     }
     this.hud.showStars(stars, label, trick, pts);
