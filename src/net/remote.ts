@@ -225,6 +225,7 @@ export class RemoteSkier {
     p.tumbleT = d[F.tumbleT] + Math.min(0.25, Math.max(0, (hostNow - d[F.t]) / 1000));
     p.tumbleSide = d[F.tumbleSide];
     p.tumbleTurns = d[F.tumbleTurns];
+    p.snow = p.tumble ? Math.min(1, Math.max(0, (p.tumbleT - 0.15) / 0.9)) : Math.max(0, (p.snow ?? 0) - 0.006);
     if (p.push > 0.1) p.pushPhase += dt * 7.2;
     const m = this.model;
     m.root.visible = visible && this.silence() < 12 && (this.flags & FLAG.out) === 0;

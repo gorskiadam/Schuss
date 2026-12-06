@@ -27,6 +27,14 @@ export interface Settings {
   gear: 'ski' | 'board';
   /** jacket colour index (multiplayer look, used everywhere) */
   jacket: number;
+  /** move the mouse to look around (no click needed) */
+  mouseLook: boolean;
+  mouseSens: number;
+  invertY: boolean;
+  /** the camera swings back behind you when you stop moving the mouse */
+  camRecenter: boolean;
+  /** time of day you see: -1 = follows the clock, else minutes after midnight */
+  timeOfDay: number;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -51,6 +59,11 @@ export const DEFAULT_SETTINGS: Settings = {
   build: 'classic',
   gear: 'ski',
   jacket: 0,
+  mouseLook: true,
+  mouseSens: 1,
+  invertY: false,
+  camRecenter: true,
+  timeOfDay: -1,
 };
 
 export interface QualityPreset {

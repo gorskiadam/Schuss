@@ -23,6 +23,11 @@ import { GhostRecorder, ghostAt } from '../skier/ghost';
 import { AISkiers } from '../skier/ai';
 import { Lift } from '../lifts/lift';
 import { PingTrail } from '../net/ping';
+import { Interior } from '../world/interior';
+import { Owls, type Owl } from '../world/owls';
+import { Eagle } from '../world/eagle';
+import { PisteSkiers } from '../world/pisteSkiers';
+import type { SolidBox } from '../world/village';
 import { nextLiftSpeed, clockMinutesFor } from '../lifts/liftMath';
 import { CameraRig, SKI_CAMS, LIFT_CAMS } from '../camera/rig';
 import { RunTimer, formatTime, splitDelta, medalFor, type CourseTiming, type TimingEvent } from '../modes/timing';
@@ -35,7 +40,7 @@ import { Hud, LiftHud } from '../ui/hud';
 import { ShortcutBoard, type BoardCtx } from '../ui/board';
 import { Menus, type DayStats, type ResultData } from '../ui/menus';
 import { t, setLang } from '../ui/i18n';
-import { h } from '../ui/dom';
+import { h, ICONS } from '../ui/dom';
 import { DAY, LIFTS, LANDMARKS, ROUTES, RESORT, altShift, resortKey, type WeatherId } from '../data/course';
 import { Multiplayer } from '../net/mp';
 import { TIME_MINUTES, MP_LIFT_SECONDS, type StartInfo, type MpKind, type RoomSettings } from '../net/room';
@@ -60,6 +65,10 @@ interface Boarding {
   yaw: number;
   chair: number;
   seat: number;
+  /** where along the cable loop we get on (the load point, or anywhere along the line) */
+  s: number;
+  /** riding down (the return side) */
+  down: boolean;
 }
 
 interface Ride {
@@ -68,6 +77,18 @@ interface Ride {
   seat: number;
   lastS: number;
   lastClunk: number;
+  down: boolean;
+  /** ride time left last frame (to notice a big frame stepping past the top) */
+  lastRem?: number;
+}
+
+/** an action waiting for Enter (or a click on its button) */
+interface Offer {
+  key: string;
+  label: string;
+  run: () => void;
+  /** its own key besides Enter (e.g. KeyO, Digit1) */
+  hot?: string;
 }
 
 interface SchoolState {
@@ -118,6 +139,23 @@ export class Game {
   readonly body = new SkierBody();
   model!: SkierModel;
   wildlife!: Wildlife;
+  owls!: Owls;
+  /** other people skiing the runs (scenery) */
+  private pisteSkiers!: PisteSkiers;
+  /** a snowy owl is carrying you: to a chair (snatch) or wherever you steer it (ride) */
+  private owlCarry: {
+    owl: Owl;
+    kind: 'snatch' | 'steer' | 'hop' | 'toss';
+    goal?: THREE.Vector3;
+    t: number;
+    lift?: Lift;
+    chair?: number;
+    seat?: number;
+    yaw: number;
+    pitch: number;
+    landing: boolean;
+    drop?: THREE.Vector2;
+  } | null = null;
   /** snow park session score */
   parkScore = 0;
   private parkBest = 0;
@@ -192,6 +230,32 @@ export class Game {
   private rightWas = false;
   /** after the finish line: when to glide into the lift (-1: not waiting) */
   private liftAt = -1;
+  private offerNext: Offer[] = [];
+  private treeStuckT = 0;
+  private snowCover = 0;
+  private snowAt = 0;
+  /** walking around inside a village house */
+  private inside: { room: Interior; box: SolidBox; x: number; z: number; yaw: number } | null = null;
+  private offerCur: Offer[] = [];
+  private offerShownKey = '';
+  private offerBox!: HTMLElement;
+  /** "Play with the owl": choosing what it does (fly you to the lift / fly around you) */
+  private owlChoice: { tree: Obstacle; t: number } | null = null;
+  /** the owl circling you right now */
+  private owlPlay: Owl | null = null;
+  /** the last tree with an owl you came close to (its button lingers a little) */
+  private owlNear: { tree: Obstacle; t: number } | null = null;
+  private wTaps: number[] = [];
+  private eTaps: number[] = [];
+  /** one owl catch per high flight */
+  private owlHopRolled = false;
+  /** the eagle (3% of games): when it comes, and what it is doing */
+  private eagle!: Eagle;
+  private eagleDue = -1;
+  private eagleRun: { phase: 'dive' | 'climb' | 'away'; t: number } | null = null;
+  /** on the lift with no chair (between two lifts): how long already */
+  private limboT = 0;
+  private lastLift: Lift | null = null;
   /** your run / lap is over: show the way to the lift */
   private liftGuide = false;
   private liftTrail: PingTrail | null = null;
@@ -217,6 +281,7 @@ export class Game {
   private crashHandled = false;
   /** recent Space taps (triple tap = super jump) */
   private jumpTaps: number[] = [];
+  private megaAt = 0;
   private lastSurfaceSpray = 0;
   // speed burst (tap E, unlimited, every mode)
   private boostSmooth = 0;
@@ -293,6 +358,7 @@ export class Game {
     this.forest = new Forest(world);
     this.scene.add(this.forest.group);
     this.props = new Props(world);
+    this.rig.solid = (x, y, z) => !!this.props.solids.inside(x, y, z, 0.6);
     this.scene.add(this.props.group);
     progress(0.93, 'loading.lifts');
     await y();
@@ -317,6 +383,12 @@ export class Game {
     for (const l of this.lifts) for (const o of l.obstacles) this.forest.hash.add(o);
     this.wildlife = new Wildlife(world.hf);
     this.scene.add(this.wildlife.group);
+    this.owls = new Owls(world.hf, this.forest.hash);
+    this.scene.add(this.owls.group);
+    this.eagle = new Eagle();
+    this.scene.add(this.eagle.root);
+    this.pisteSkiers = new PisteSkiers(world);
+    this.scene.add(this.pisteSkiers.group);
     terrainUniforms.uAltShift.value = altShift();
     terrainUniforms.uRockTint.value.setRGB(...RESORT.terrain.rockTint);
     this.ghostModel = new SkierModel(PLAYER_COLORS, { ghost: true });
@@ -333,6 +405,7 @@ export class Game {
     window.addEventListener('keydown', (e) => {
       if (e.repeat) return;
       if (e.code === 'ArrowUp' || e.code === 'ArrowDown') this.pushArrow(e.code === 'ArrowUp' ? 'up' : 'down');
+      if (e.code === 'KeyW') this.onWTap();
     });
     const startAudio = () => {
       this.audio.start();
@@ -343,6 +416,8 @@ export class Game {
     window.addEventListener('gamepadconnected', () => this.hud.toast(t('toast.gamepad')));
     this.renderer.domElement.addEventListener('click', () => {
       if (this.photo && !this.input.pointerLocked) this.input.requestPointerLock();
+      // mouse look like any game: click the slope to grab the mouse (Esc gives it back)
+      else if (this.mouseLookActive() && !this.input.pointerLocked) this.input.requestPointerLock();
     });
     progress(1, 'loading.done');
   }
@@ -392,6 +467,18 @@ export class Game {
       world: this.world,
       lifts: this.lifts,
       applySettings: () => this.applySettings(),
+      liveWeather: (w) => {
+        saveSettings(this.settings);
+        if (this.photo) return;
+        this.weather = w;
+        this.day.setWeather(w);
+        this.day.setTime(this.settings.timeOfDay >= 0 ? this.settings.timeOfDay : this.clock);
+        this.applyWeatherFx();
+      },
+      getCam: () => this.rig.skiCam,
+      setCam: (c) => {
+        if ((SKI_CAMS as string[]).includes(c)) this.rig.skiCam = c as typeof this.rig.skiCam;
+      },
       startFreeRide: () => this.startFreeRide(),
       startSchool: () => this.startSchool(),
       startTimeTrial: (r) => this.startTimeTrial(r),
@@ -420,6 +507,19 @@ export class Game {
     this.debugEl = h('div', { id: 'debug', class: 'glass hidden' });
     this.veilText = h('div', { class: 'whoosh' });
     this.veil = h('div', { class: 'fade-veil' }, this.veilText);
+    this.offerBox = h('div', { class: 'act-offers hidden' });
+    this.uiRoot.append(this.offerBox);
+    this.buildCorner();
+    window.addEventListener('keydown', (e) => {
+      if (e.repeat || !this.offerCur.length) return;
+      const tg = e.target as HTMLElement | null;
+      if (tg && (tg.tagName === 'INPUT' || tg.tagName === 'TEXTAREA')) return;
+      if (e.code === 'Enter' || e.code === 'NumpadEnter') this.takeOffer(this.offerCur[0]);
+      else {
+        const o = this.offerCur.find((x) => x.hot === e.code);
+        if (o) this.takeOffer(o);
+      }
+    });
     this.uiRoot.append(this.hud.el, this.liftHud.el, this.liftHud.badge, this.board.el, this.board.chip, this.menus.root, this.debugEl, this.veil);
     this.board.setCollapsed(this.settings.boardCollapsed);
     this.board.render();
@@ -492,6 +592,7 @@ export class Game {
     }
     this.input.poll();
     this.handleGlobalKeys();
+    this.updateMouseLook(dt);
     this.mp?.frame(dt);
     // online races can't be frozen: the pause menu just sits on top
     const frozen = (this.paused && this.mode !== 'mp') || this.mapOpen || this.photo || this.menuBlocks();
@@ -514,12 +615,97 @@ export class Game {
         default:
           this.updateIdle(dt);
       }
+      // owls that were flying with you fly home while you ride the lift
+      if (this.state === 'lift' || this.state === 'boarding') {
+        this.owls.update(dt, { pos: this.renderPos, vel: new THREE.Vector3(), height: 0, grounded: true, busy: true });
+        if (this.eagleRun && this.eagleRun.phase !== 'climb') this.updateEagle(dt);
+      }
     }
     this.updateWorldVisuals(dt, frozen);
     this.mp?.lateUpdate();
     this.render();
     this.board.syncHeld();
     this.input.endFrame();
+  }
+
+  // ------------------------------------------------------------------ top-left corner: settings + mouse look
+  private cornerMouse!: HTMLButtonElement;
+  private buildCorner() {
+    const box = h('div', { class: 'corner-btns' });
+    const gear = h('button', { class: 'corner-btn glass', title: t('corner.settings'), 'aria-label': t('corner.settings') }) as HTMLButtonElement;
+    gear.innerHTML = ICONS.settings;
+    gear.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.audio.click();
+      this.openSettingsAnywhere();
+    });
+    const mouse = h('button', { class: 'corner-btn glass', title: t('corner.mouse'), 'aria-label': t('corner.mouse') }) as HTMLButtonElement;
+    mouse.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="3" width="12" height="18" rx="6"/><path d="M12 7v4"/></svg>';
+    mouse.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.audio.click();
+      this.settings.mouseLook = !this.settings.mouseLook;
+      saveSettings(this.settings);
+      this.syncCorner();
+      this.hud.toast(t(this.settings.mouseLook ? 'toast.mouseOn' : 'toast.mouseOff'), 1800);
+    });
+    this.cornerMouse = mouse;
+    box.append(gear, mouse);
+    this.uiRoot.append(box);
+    this.syncCorner();
+  }
+
+  private syncCorner() {
+    this.cornerMouse?.classList.toggle('on', this.settings.mouseLook);
+  }
+
+  /** the gear: settings on top of the title, the lobby, the pause menu or the slope (single player pauses) */
+  private openSettingsAnywhere() {
+    if (this.photo || this.mapOpen) return;
+    if (this.input.pointerLocked) document.exitPointerLock?.();
+    const done = () => {
+      this.syncCorner();
+      if (pausedHere) this.resume();
+    };
+    let pausedHere = false;
+    if (!this.menus.isOpen && this.mode !== 'mp' && (this.state === 'skiing' || this.state === 'lift' || this.state === 'boarding')) {
+      this.paused = true;
+      this.audio.setPaused(true);
+      pausedHere = true;
+    }
+    this.menus.overlaySettings(done);
+  }
+
+  /** mouse look is live: skiing / flying, no menu, map or photo mode in the way */
+  private mouseLookActive() {
+    return this.settings.mouseLook && !this.photo && !this.mapOpen && !this.paused && !this.menus.isOpen && !this.inside &&
+      (this.state === 'skiing' || this.state === 'lift' || this.state === 'boarding');
+  }
+
+  private lookIdle = 0;
+  /** mouse: right = look right, up = the sky, down = the snow; drifts back behind you when you let it be */
+  private updateMouseLook(dt: number) {
+    const inp = this.input;
+    const rig = this.rig;
+    const on = this.mouseLookActive();
+    if (!on && inp.pointerLocked && !this.photo) document.exitPointerLock?.();
+    if (!on || this.state !== 'skiing') {
+      rig.freeYaw *= 1 - Math.min(1, dt * 4);
+      rig.freePitch *= 1 - Math.min(1, dt * 4);
+      return;
+    }
+    const sens = 0.0032 * (this.settings.mouseSens || 1);
+    const mx = inp.mouseX, my = inp.mouseY;
+    if (Math.abs(mx) + Math.abs(my) > 0) this.lookIdle = 0;
+    else this.lookIdle += dt;
+    rig.freeYaw -= mx * sens;
+    rig.freeYaw = Math.atan2(Math.sin(rig.freeYaw), Math.cos(rig.freeYaw));
+    rig.freePitch = THREE.MathUtils.clamp(rig.freePitch - my * sens * (this.settings.invertY ? -1 : 1), -0.9, 1.1);
+    if (this.settings.camRecenter && this.lookIdle > 1.2) {
+      const k = 1 - Math.min(1, dt * 2.2);
+      rig.freeYaw *= k;
+      rig.freePitch *= k;
+    }
   }
 
   /** in results / summary we still render, but the sim should idle */
@@ -586,7 +772,25 @@ export class Game {
       if (this.state === 'results' && inp.pressed('restart')) this.retry();
       return;
     }
-    // gameplay contexts
+    // gameplay contexts. Esc first: off the chair, out of the owl's talons, never mind the owl
+    if (inp.pressed('back')) {
+      if (ctx === 'lift') {
+        this.jumpOffLift();
+        return;
+      }
+      if (this.owlCarry) {
+        this.owlDropNow();
+        return;
+      }
+      if (this.eagleRun?.phase === 'climb') {
+        this.eagleDrop();
+        return;
+      }
+      if (this.owlChoice) {
+        this.owlChoice = null;
+        return;
+      }
+    }
     if (inp.pressed('pause')) {
       this.pause();
       return;
@@ -750,11 +954,17 @@ export class Game {
       } else if (e.type === 'wolf-escaped') {
         this.hud.toast(t('wolf.escaped'), 3000);
         this.audio.howl();
+      } else if (e.type === 'wolf-seen') {
+        this.hud.toast(t('wolf.watch'), 4200);
+      } else if (e.type === 'wolf-pounce') {
+        this.audio.growl();
       } else if (e.type === 'wolf-caught') {
         b.crash('wolf');
         this.audio.growl();
+        this.rig.addShake(0.8);
       }
     }
+    this.updateOwls(dt);
     if (this.wildlife.chasing && !b.crashed) {
       this.hud.prompt(t('wolf.prompt'));
       if (Math.random() < dt * 0.4) this.audio.growl();
@@ -808,6 +1018,8 @@ export class Game {
     this.paused = false;
     this.mapOpen = false;
     this.clearRunState();
+    // once in a while (3% of games) an eagle comes for you
+    this.rollEagle();
     this.tracks.clear();
     this.hud.clearTransient();
     this.model.root.visible = true;
@@ -819,6 +1031,23 @@ export class Game {
   }
 
   private clearRunState() {
+    if (this.owlCarry) {
+      this.owls.release(this.owlCarry.owl);
+      this.owlCarry = null;
+    }
+    this.owls?.reset();
+    this.owlChoice = null;
+    this.owlPlay = null;
+    this.owlNear = null;
+    this.owlHopRolled = false;
+    this.eagleRun = null;
+    if (this.eagle) this.eagle.root.visible = false;
+    this.body.wipeoutOnLanding = false;
+    this.limboT = 0;
+    if (this.inside) {
+      this.inside.room.dispose();
+      this.inside = null;
+    }
     this.timer = null;
     this.timedRoute = null;
     this.freeTimerValid = false;
@@ -1188,13 +1417,33 @@ export class Game {
   }
 
   /** triple-tap Space: the super jump (online the host may limit how many) */
+  /** double-tap Space fired (no third tap came): the big jump */
+  private updateMegaJump() {
+    if (!this.megaAt || performance.now() < this.megaAt) return;
+    this.megaAt = 0;
+    this.jumpTaps.length = 0;
+    if (this.state !== 'skiing' || this.countdown > 0) return;
+    if (this.body.megaJump(this.env)) {
+      this.audio.whoosh();
+      this.rig.addShake(0.15);
+      this.hud.toast(t('hud.mega'), 900);
+    }
+  }
+
   private updateSuperJump() {
+    this.updateMegaJump();
     if (!this.input.pressed('jump') || this.countdown > 0 || this.paused || this.state !== 'skiing') return;
     const now = performance.now();
     this.jumpTaps = this.jumpTaps.filter((t0) => now - t0 < 650);
     this.jumpTaps.push(now);
+    // two taps: a big jump, unless a third tap makes it a super jump
+    if (this.jumpTaps.length === 2) {
+      this.megaAt = now + 230;
+      return;
+    }
     if (this.jumpTaps.length < 3) return;
     this.jumpTaps.length = 0;
+    this.megaAt = 0;
     if (this.mp && this.mode === 'mp' && !this.mp.canSuperJump()) {
       this.hud.toast(t('hud.superNone'), 1400);
       return;
@@ -1213,13 +1462,11 @@ export class Game {
     this.arrowSeq.push({ k, t: now });
     if (this.arrowSeq.length > 3) this.arrowSeq.shift();
     if (this.state !== 'skiing' || this.countdown > 0 || this.paused) return;
+    // in the air one tap is enough: ↓ backflip, ↑ front flip (the old ↓↑ / ↑↓ combos start with the same key)
     const n = this.arrowSeq.length;
-    if (n < 2) return;
-    const a = this.arrowSeq[n - 2];
     const b = this.arrowSeq[n - 1];
-    if (b.t - a.t > 450 || a.k === b.k) return;
-    // down then up = backflip, up then down = front flip
-    if (this.body.startFlip(a.k === 'down' ? -1 : 1, this.env)) {
+    if (n >= 2 && b.t - this.arrowSeq[n - 2].t < 450 && this.body.flipActive) return;
+    if (this.body.startFlip(b.k === 'down' ? -1 : 1, this.env)) {
       this.audio.whoosh();
       this.arrowSeq.length = 0;
     }
@@ -1241,6 +1488,20 @@ export class Game {
   private updateBoost(dt: number) {
     const b = this.body;
     this.updateSuperJump();
+    // E E E: dare the wolf (if one is watching you, it comes for you)
+    if (this.input.pressed('boost') && this.countdown <= 0 && !this.paused) {
+      const now = performance.now();
+      this.eTaps = this.eTaps.filter((t0) => now - t0 < 900);
+      this.eTaps.push(now);
+      if (this.eTaps.length >= 3) {
+        this.eTaps.length = 0;
+        if (this.wildlife.provoke(this.renderPos)) {
+          this.hud.center(t('wolf.chase'), t('wolf.chase.sub'), 3200);
+          this.audio.growl();
+          this.rig.addShake(0.3);
+        }
+      }
+    }
     if (this.input.pressed('boost') && this.countdown <= 0 && !this.paused && (this.mp?.canBurst() ?? true) && b.burst()) {
       this.mp?.usedBurst();
       this.audio.whoosh();
@@ -1253,6 +1514,18 @@ export class Game {
   }
 
   private updateSkiing(dt: number) {
+    if (this.inside) {
+      this.updateInside(dt);
+      return;
+    }
+    if (this.owlCarry) {
+      this.updateOwlCarry(dt);
+      return;
+    }
+    if (this.eagleRun?.phase === 'climb') {
+      this.updateEagleCarry(dt);
+      return;
+    }
     // online countdown runs on the shared clock so everyone goes at the same moment
     if (this.mode === 'mp' && this.mp && !this.mp.went) {
       if (this.mp.countdown()) {
@@ -1325,6 +1598,9 @@ export class Game {
       if (this.state !== 'skiing') break;
     }
     if (this.state !== 'skiing') return;
+    this.checkRoof();
+    this.updateEagle(dt);
+    if (this.owlCarry || this.eagleHolds()) return;
     const alpha = this.acc / STEP;
     this.placeModel(alpha);
     this.processEvents();
@@ -1365,14 +1641,22 @@ export class Game {
     this.updateWildlife(dt);
     this.updateParkMode();
     this.hud.setJumpCharge(this.body.grounded && this.body.jumpHold > 0.35 ? this.body.jumpCharge : null);
-    this.hud.setBalance(this.body.flipActive && !this.body.crashed ? this.body.balance : null);
+    this.hud.setBalance(null);
     this.gateCooldown = Math.max(0, this.gateCooldown - dt);
-    this.checkLiftZones();
+    if (this.owlChoice) this.checkOwlPlay(dt);
+    else {
+      // the owl first (Enter / O), getting out of the tree second (G)
+      this.checkOwlPlay(dt);
+      this.checkTreeStuck(dt);
+    }
+    this.checkHouseDoor();
+    this.checkLiftZones(dt);
     this.updateFreeRide();
     this.updateSchool(dt);
     this.updateTTFinish(dt);
     this.updateFinishLift();
     this.updatePrompts();
+    this.showOffer();
   }
 
   private skierView() {
@@ -1422,6 +1706,9 @@ export class Game {
         return { nx: dx / l, nz: dz / l, depth: r - d, hard: true, kind: o.kind };
       }
     }
+    // village houses: solid boxes (fly over the roofs, never through the walls)
+    const sh = this.props.solids.hit(x, this.body.pos.y, z, 0.4);
+    if (sh) return { nx: sh.nx, nz: sh.nz, depth: sh.depth, hard: true, kind: 'building' };
     // safety nets on the Olimpia: they bounce you back, unless you jump over them (about 2 m clearance)
     const r0 = this.world.routes[0];
     const pr = r0.project(x, z, this.hints[0] >= 0 ? this.hints[0] : -1, 40);
@@ -1715,19 +2002,20 @@ export class Game {
       const [ax, az] = l.def.bottom, [bx, bz] = l.def.top;
       const dx = bx - ax, dz = bz - az;
       const tt = Math.max(0, Math.min(1, ((b.pos.x - ax) * dx + (b.pos.z - az) * dz) / (dx * dx + dz * dz)));
-      if (Math.hypot(b.pos.x - (ax + dx * tt), b.pos.z - (az + dz * tt)) > 10) continue;
+      if (Math.hypot(b.pos.x - (ax + dx * tt), b.pos.z - (az + dz * tt)) > 12) continue;
       for (let i = 0; i < l.chairCount; i++) {
         if (i === l.playerChair) continue;
         const s = l.chairS(i);
         // only chairs on the way up, away from the stations
         if (s < l.loadS + 12 || s > l.unloadS - 25) continue;
         l.chairTransform(i, p, q);
-        if (Math.abs(p.x - b.pos.x) > 4 || Math.abs(p.z - b.pos.z) > 4) continue;
+        if (Math.abs(p.x - b.pos.x) > 6 || Math.abs(p.z - b.pos.z) > 6) continue;
         for (let seat = 0; seat < l.def.seats; seat++) {
           l.seatTransform(i, seat, p, q);
           const dy = b.pos.y - p.y;
-          if (Math.hypot(p.x - b.pos.x, p.z - b.pos.z) < 1.7 && dy > -2.3 && dy < 1.4) {
-            this.catchChair(l, i, seat);
+          if (Math.hypot(p.x - b.pos.x, p.z - b.pos.z) < 3.5 && dy > -3.2 && dy < 2) {
+            const ci = i, cs = seat;
+            this.setOffer('chair', t('lift.grab'), () => this.catchChair(l, ci, cs));
             return;
           }
         }
@@ -1739,8 +2027,8 @@ export class Game {
     this.hud.center(t('lift.caught'), '', 1600);
     this.audio.clunk();
     this.rig.bump = 1;
-    if (this.mode === 'free' || this.mode === 'school') this.startBoarding(l);
-    else this.enterLift(l);
+    if (this.mode === 'free' || this.mode === 'school') this.startBoarding(l, l.chairS(chair));
+    else this.enterLift(l, l.chairS(chair));
     const bd = this.boarding;
     if (!bd) return;
     bd.chair = chair;
@@ -1786,7 +2074,9 @@ export class Game {
         this.dayStats.crashes++;
         this.lifetime.crashes++;
         this.rig.addShake(1);
+        // a big burst of snow: you go in head first
         this.particles.emit(this.curPos, new THREE.Vector3(b.vel.x * 0.3, 2, b.vel.z * 0.3), 4, 40, 0.6, 1.2);
+        this.particles.emit(this.curPos, new THREE.Vector3(b.vel.x * 0.15, 3.5, b.vel.z * 0.15), 3, 60, 1.1, 1.6);
         this.tracks.break();
       } else if (e.type === 'bounce') {
         if (e.kind === 'gate') this.audio.gateClack();
@@ -1815,7 +2105,9 @@ export class Game {
       // free riding in the forest is fine: only rock faces and cliffs send you back
       const bad = hf.surfaceAt(b.pos.x, b.pos.z) === SURF_ROCK || hf.slopeDeg(b.pos.x, b.pos.z) > 38 || !hf.inside(b.pos.x, b.pos.z, 80);
       if (bad) {
-        const c = this.checkpoint;
+        // somewhere you can't stand (rock face, cliff): up on the nearest piste right next to you,
+        // never all the way back to the top
+        const c = this.nearestPisteSpot() ?? this.checkpoint;
         b.place(c.x, c.z, c.yaw, this.env, 0);
         b.standUp(c.yaw);
         this.curPos.set(b.pos.x, b.pos.y, b.pos.z);
@@ -1831,6 +2123,23 @@ export class Game {
         b.standUp(b.crashYaw);
       }
     }
+  }
+
+  /** the closest point on any run to where you are (for getting up after a fall somewhere unskiable) */
+  private nearestPisteSpot(): { x: number; z: number; yaw: number } | null {
+    let best = -1;
+    let bd = 400;
+    this.updateProjections(true);
+    this.proj.forEach((p, i) => {
+      if (p && p.dist < bd) {
+        bd = p.dist;
+        best = i;
+      }
+    });
+    if (best < 0) return null;
+    const r = this.world.routes[best];
+    const q = r.pointAt(this.proj[best].s);
+    return { x: q.x, z: q.z, yaw: Math.atan2(q.tx, q.tz) };
   }
 
   private placeModel(alpha: number) {
@@ -1855,10 +2164,19 @@ export class Game {
     p.airPitch = b.grounded ? 0 : b.airPitch;
     p.tumble = b.crashed ? 1 : 0;
     p.tumbleT = b.crashTime;
+    // snow caked on after a wipeout: builds while you tumble, shakes off a couple of seconds after you get up
+    {
+      const now = performance.now();
+      const sdt = Math.min(0.1, (now - this.snowAt) / 1000);
+      this.snowAt = now;
+      if (b.crashed) this.snowCover = Math.max(this.snowCover, THREE.MathUtils.smoothstep(b.crashTime, 0.15, 1.1));
+      else if (b.gettingUp <= 0) this.snowCover = Math.max(0, this.snowCover - sdt * 0.35);
+      p.snow = this.snowCover;
+    }
     p.getUp = Math.max(0, b.gettingUp / 0.9);
     p.seated = 0;
     p.compress = b.compress;
-    p.flip = b.grounded ? 0 : b.flipAngle + (b.flipActive ? b.balance * 0.45 : 0);
+    p.flip = b.grounded ? 0 : b.flipAngle;
     p.grab = b.grounded ? 0 : b.grabbing;
     if (b.crashed && b.crashTime < 0.05) {
       p.tumbleSide = Math.random() < 0.5 ? -1 : 1;
@@ -1899,6 +2217,10 @@ export class Game {
   private fxSkiing(dt: number) {
     const b = this.body;
     const pos = this.renderPos;
+    // tumbling: a cloud of powder kicked up as you roll
+    if (b.crashed && b.speed > 2 && Math.random() < 0.6) {
+      this.particles.emit(this.curPos, new THREE.Vector3(b.vel.x * 0.2, 1.6, b.vel.z * 0.2), 1.2, 6, 0.8, 1.1);
+    }
     if (b.grounded && !b.crashed && b.speed > 1) {
       this.tracks.add(pos, b.yaw, 0.08 + b.skid * 0.22 + b.hockey * 0.3, 0.55 + b.skid * 0.45);
     } else this.tracks.break();
@@ -1949,27 +2271,16 @@ export class Game {
     this.hud.prompt(null);
   }
 
-  private checkLiftZones() {
+  private boardDwell = 0;
+  private unloadedAt = -99;
+  private checkLiftZones(dt: number) {
     const b = this.body;
     this.checkChairCatch();
-    if (this.state !== 'skiing') return;
-    if (this.mode !== 'free' && this.mode !== 'school') {
-      // every other mode: ski into the station (not too fast) and wait for your chair
-      if (b.crashed || !b.grounded || !this.liftAllowed()) return;
+    if (this.state !== 'skiing' || b.crashed || !b.grounded) return;
+    // free ride after closing time: the bottom station ends the day
+    if (this.mode === 'free' && this.clock >= DAY.liftsClose) {
       for (const l of this.lifts) {
-        const d = Math.hypot(b.pos.x - l.loadZone.x, b.pos.z - l.loadZone.z);
-        if (d < l.loadZone.r + 2 && b.speed < 12) {
-          this.enterLift(l);
-          return;
-        }
-      }
-      return;
-    }
-    if (b.crashed || !b.grounded) return;
-    for (const l of this.lifts) {
-      const d = Math.hypot(b.pos.x - l.loadZone.x, b.pos.z - l.loadZone.z);
-      if (d < l.loadZone.r && b.speed < 9) {
-        if (this.mode === 'free' && this.clock >= DAY.liftsClose) {
+        if (Math.hypot(b.pos.x - l.loadZone.x, b.pos.z - l.loadZone.z) < l.loadZone.r && b.speed < 9) {
           if (!this.closedToastShown) {
             this.closedToastShown = true;
             this.hud.toast(t('lift.closed'), 3500);
@@ -1977,14 +2288,926 @@ export class Game {
           if (l === this.lifts[0]) this.endDay();
           return;
         }
-        if (this.mode === 'school' && this.school) {
-          if (l !== this.lifts[0]) continue;
-          this.completeSchool();
+      }
+      return;
+    }
+    if (!this.liftAllowed() || b.speed > 14) return;
+    // anywhere along a lift line: Enter to ride (up, or down from near the top)
+    let best: Lift | null = null;
+    let bd = 16, bt = 0;
+    for (const l of this.lifts) {
+      const [ax, az] = l.def.bottom, [bx, bz] = l.def.top;
+      const dx = bx - ax, dz = bz - az;
+      const tt = ((b.pos.x - ax) * dx + (b.pos.z - az) * dz) / (dx * dx + dz * dz);
+      if (tt < -0.03 || tt > 1.03) continue;
+      const tc = Math.max(0, Math.min(1, tt));
+      const d = Math.hypot(b.pos.x - (ax + dx * tc), b.pos.z - (az + dz * tc));
+      if (d < bd) {
+        bd = d;
+        best = l;
+        bt = tc;
+      }
+    }
+    if (!best) {
+      this.boardDwell = 0;
+      return;
+    }
+    const l = best;
+    if (this.mode === 'school' && this.school && l !== this.lifts[0]) return;
+    // standing on a blue board: the chair just takes you (Enter still works)
+    if (this.simTime - this.unloadedAt > 2.5) {
+      const onBoard = (bx: number, bz: number) => {
+        const rx = b.pos.x - bx, rz = b.pos.z - bz;
+        const along = rx * l.u.x + rz * l.u.y;
+        const lat = rx * l.right.x + rz * l.right.y;
+        return Math.abs(lat) < l.chairWidth / 2 + 1.2 && along > -2.6 && along < 2;
+      };
+      const up = onBoard(l.upBoard.x, l.upBoard.z) && b.speed < 9;
+      const down = !up && onBoard(l.downBoard.x, l.downBoard.z) && b.speed < 5;
+      if (up || down) {
+        this.boardDwell += dt;
+        if (this.boardDwell > (up ? 0.35 : 0.5)) {
+          this.boardDwell = 0;
+          if (down) this.rideDown(l, l.downBoard.s);
+          else if (this.mode === 'free' || this.mode === 'school') {
+            if (this.mode === 'school' && this.school) this.completeSchool();
+            this.startBoarding(l, l.loadS);
+          } else this.enterLift(l, l.loadS);
+          return;
         }
-        this.startBoarding(l);
+      } else this.boardDwell = 0;
+    }
+    if (bt > 0.9) {
+      this.setOffer('down:' + l.def.id, t('lift.rideDown'), () => this.rideDown(l, this.downSAt(l, b.pos.x, b.pos.z)));
+      return;
+    }
+    const s = bt < 0.04 ? l.loadS : Math.max(l.loadS, Math.min(l.unloadS - 40, this.upSAt(l, b.pos.x, b.pos.z)));
+    this.setOffer('up:' + l.def.id, t('lift.rideUp'), () => {
+      if (this.mode === 'free' || this.mode === 'school') {
+        if (this.mode === 'school' && this.school) this.completeSchool();
+        this.startBoarding(l, s);
+      } else this.enterLift(l, s);
+    });
+  }
+
+  /** the point of the up side of the cable nearest to (x, z) */
+  private upSAt(l: Lift, x: number, z: number): number {
+    return this.nearestLoopS(l, x, z, 0, l.upLength);
+  }
+  /** the point of the down (return) side nearest to (x, z) */
+  private downSAt(l: Lift, x: number, z: number): number {
+    return this.nearestLoopS(l, x, z, l.upLength + 4, l.loop - 4);
+  }
+  private nearestLoopS(l: Lift, x: number, z: number, a: number, b: number): number {
+    const p = this.tmpSeat;
+    let best = a, bd = Infinity;
+    for (let s = a; s <= b; s += 4) {
+      l.pointAt(s, p);
+      const d = (p.x - x) ** 2 + (p.z - z) ** 2;
+      if (d < bd) {
+        bd = d;
+        best = s;
+      }
+    }
+    return best;
+  }
+
+  /** the chair that next reaches loop distance s */
+  private nextChairAt(l: Lift, s: number, minWait: number): number {
+    const tl = l.timeAt(s);
+    let best = 0, bw = Infinity;
+    for (let i = 0; i < l.chairCount; i++) {
+      const ph = ((l.chairPhase(i) % l.period) + l.period) % l.period;
+      let w = tl - ph;
+      while (w < minWait) w += l.period;
+      if (w < bw) {
+        bw = w;
+        best = i;
+      }
+    }
+    return best;
+  }
+
+  /** ride a lift down (from the top station or anywhere along the line) */
+  private rideDown(l: Lift, s: number) {
+    this.mpLift = null;
+    this.liftGuide = false;
+    this.startBoarding(l, s, true);
+  }
+
+  /** a ride down is over: off at the bottom station */
+  private unloadBottom(l: Lift) {
+    const z = l.loadZone;
+    const x = z.x + l.right.x * 7, zz = z.z + l.right.y * 7;
+    this.state = 'skiing';
+    this.liftHud.show(false);
+    this.liftMult = 1;
+    this.spawn(x, zz, l.yawUp + Math.PI, 2);
+    this.unloadedAt = this.simTime;
+    this.setCheckpoint(x, zz, l.yawUp + Math.PI, -1, 0);
+    this.hud.toast(t('lift.arrive'));
+    if (this.mode === 'mp') this.mp?.protect(3);
+  }
+
+  // ------------------------------------------------------------------ stuck in a tree
+  /** in (or crashed into) a tree and barely moving: offer a way out */
+  private checkTreeStuck(dt: number) {
+    const b = this.body;
+    let near = false;
+    for (const o of this.forest.hash.query(b.pos.x, b.pos.z, 4, this.obstacleBuf)) {
+      if (o.kind !== 'tree' && o.kind !== 'rock' && o.kind !== 'building') continue;
+      if (Math.hypot(b.pos.x - o.x, b.pos.z - o.z) < o.r + 2.2) {
+        near = true;
+        break;
+      }
+    }
+    const slow = Math.hypot(b.vel.x, b.vel.z) < 3;
+    this.treeStuckT = near && (slow || b.crashed) ? this.treeStuckT + dt : 0;
+    if (this.treeStuckT > 0.8) this.setOffer('tree', t('hud.outOfTree'), () => this.getOutOfTree(), 'KeyG');
+  }
+
+  /** put the skier on a free spot: the piste if it is close, otherwise the nearest clear snow */
+  private getOutOfTree() {
+    const b = this.body;
+    const hf = this.world.hf;
+    const clear = (x: number, z: number) => {
+      if (!hf.inside(x, z, 80) || hf.surfaceAt(x, z) === SURF_ROCK || hf.slopeDeg(x, z) > 36) return false;
+      for (const o of this.forest.hash.query(x, z, 6, this.obstacleBuf)) if (Math.hypot(x - o.x, z - o.z) < o.r + 3) return false;
+      return true;
+    };
+    let spot: { x: number; z: number; yaw: number } | null = null;
+    const ps = this.nearestPisteSpot();
+    if (ps && Math.hypot(ps.x - b.pos.x, ps.z - b.pos.z) < 90 && clear(ps.x, ps.z)) spot = ps;
+    for (let r = 4; !spot && r <= 60; r += 3) {
+      for (let k = 0; k < 16; k++) {
+        const a = (k / 16) * Math.PI * 2;
+        const x = b.pos.x + Math.cos(a) * r, z = b.pos.z + Math.sin(a) * r;
+        if (clear(x, z)) {
+          spot = { x, z, yaw: ps?.yaw ?? b.yaw };
+          break;
+        }
+      }
+    }
+    spot ??= ps ?? this.checkpoint;
+    b.place(spot.x, spot.z, spot.yaw, this.env, 0);
+    if (b.crashed) b.standUp(spot.yaw);
+    this.crashHandled = true;
+    this.curPos.set(b.pos.x, b.pos.y, b.pos.z);
+    this.prevPos.copy(this.curPos);
+    this.hints.fill(-1);
+    this.updateProjections(true);
+    this.treeStuckT = 0;
+    if (this.mode === 'free') this.freeTimerValid = false;
+  }
+
+  // ------------------------------------------------------------------ owls
+  private updateOwls(dt: number) {
+    const b = this.body;
+    const hf = this.world.hf;
+    const height = b.pos.y - hf.height(b.pos.x, b.pos.z);
+    const roll = this.owls.update(dt, {
+      pos: this.renderPos,
+      vel: new THREE.Vector3(b.vel.x, b.vel.y, b.vel.z),
+      height,
+      grounded: b.grounded || b.crashed,
+      busy: !!this.owlCarry || !!this.inside || b.crashed || this.countdown > 0 || !!this.eagleRun,
+    });
+    if (roll === 'flyby') {
+      this.hud.toast(t('owl.flyby'), 2600);
+      this.audio.whoosh();
+    }
+    if (this.owlPlay && this.owlPlay.state !== 'play') this.owlPlay = null;
+    // really high up (a super jump off a hill): half the time an owl catches you and sets you down a bit further on
+    if (b.grounded || b.crashed) this.owlHopRolled = false;
+    else if (!this.owlHopRolled && height > 22 && b.vel.y < 4 && !this.owlCarry && !this.eagleRun && this.countdown <= 0) {
+      this.owlHopRolled = true;
+      if (Math.random() < 0.1) this.startOwlHop();
+    }
+  }
+
+  /** near a tree with its owl at home: play with it (and choose what it does) */
+  private checkOwlPlay(dt: number) {
+    const b = this.body;
+    const ch = this.owlChoice;
+    if (ch) {
+      ch.t += dt;
+      if (ch.t > 14 || Math.hypot(ch.tree.x - b.pos.x, ch.tree.z - b.pos.z) > 60 || this.owlCarry) {
+        this.owlChoice = null;
+        return;
+      }
+      // to a chair when a lift is open to you, otherwise it just picks you up and flies you somewhere
+      if (this.liftAllowed() && this.owlTargetChair()) this.setOffer('owl.toLift', t('owl.toLift'), () => this.owlPlayLift(ch.tree), 'Digit1');
+      else this.setOffer('owl.away', t('owl.away'), () => this.owlPlayAway(ch.tree), 'Digit1');
+      this.setOffer('owl.around', t('owl.around'), () => this.owlPlayAround(ch.tree), 'Digit2');
+      return;
+    }
+    if (this.owlCarry || this.owlPlay || this.eagleRun || this.countdown > 0) return;
+    // the button stays a few seconds after you pass the tree (after a fall you slide on down the slope)
+    const near = !b.crashed && (!b.grounded || Math.hypot(b.vel.x, b.vel.z) > 13) ? null : this.owls.nearestPerched(this.renderPos, 7);
+    if (near) this.owlNear = { tree: near, t: 0 };
+    else if (this.owlNear) {
+      this.owlNear.t += dt;
+      if (this.owlNear.t > 4 || Math.hypot(this.owlNear.tree.x - b.pos.x, this.owlNear.tree.z - b.pos.z) > 40) this.owlNear = null;
+    }
+    const tr = this.owlNear?.tree;
+    if (!tr) return;
+    this.setOffer('owl.play', t('owl.play'), () => {
+      this.owlNear = null;
+      this.owlChoice = { tree: tr, t: 0 };
+      this.audio.click();
+    }, 'KeyO');
+  }
+
+  /** up off the snow (after a fall) for the owl to take you */
+  private owlStandUp() {
+    const b = this.body;
+    if (b.crashed) b.standUp(b.yaw);
+    this.crashHandled = true;
+    this.treeStuckT = 0;
+  }
+
+  private owlPlayLift(tr: Obstacle) {
+    this.owlChoice = null;
+    const owl = this.owls.launch(tr);
+    if (!owl) return;
+    this.owlStandUp();
+    this.startOwlSnatch(owl);
+  }
+
+  private owlPlayAway(tr: Obstacle) {
+    this.owlChoice = null;
+    const owl = this.owls.launch(tr);
+    if (!owl) return;
+    this.owlStandUp();
+    if (!this.startOwlHop(owl, true)) this.owls.release(owl);
+  }
+
+  private owlPlayAround(tr: Obstacle) {
+    this.owlChoice = null;
+    const owl = this.owls.launch(tr);
+    if (!owl) return;
+    this.owls.play(owl, this.renderPos);
+    this.owlPlay = owl;
+    this.hud.toast(t('owl.playing'), 3000);
+    this.audio.whoosh();
+  }
+
+  /** the hidden one: W W W while you play with an owl and you fly it yourself */
+  private onWTap() {
+    if (this.state !== 'skiing' || this.paused || this.inside) return;
+    const now = performance.now();
+    this.wTaps = this.wTaps.filter((t0) => now - t0 < 1000);
+    this.wTaps.push(now);
+    if (this.wTaps.length < 3) return;
+    this.wTaps.length = 0;
+    const c = this.owlCarry;
+    // with an owl near you (circling you, carrying you, or at home on the tree next to you): take the controls
+    if (!c && !this.owlPlay && !this.eagleRun) {
+      const tr = this.owlChoice?.tree ?? this.owlNear?.tree ?? this.owls.nearestPerched(this.renderPos, 8);
+      if (tr) {
+        this.owlChoice = null;
+        const o = this.owls.launch(tr);
+        if (o) {
+          this.owls.play(o, this.renderPos);
+          this.owlPlay = o;
+        }
+      }
+    }
+    if (c && c.kind !== 'steer') {
+      c.kind = 'steer';
+      c.landing = false;
+      c.drop = undefined;
+      c.yaw = c.owl.yaw;
+      c.t = Math.max(c.t, 0.7);
+      this.owlSteerHello();
+    } else if (!c && this.owlPlay && this.owlPlay.state === 'play') {
+      const o = this.owls.takeCarrier(this.renderPos, this.owlPlay);
+      this.owlPlay = null;
+      this.owlStandUp();
+      const b = this.body;
+      this.owlCarry = { owl: o, kind: 'steer', t: 0, yaw: Math.hypot(b.vel.x, b.vel.z) > 1 ? Math.atan2(b.vel.x, b.vel.z) : b.yaw, pitch: 0, landing: false };
+      this.owlSteerHello();
+    }
+  }
+
+  private owlSteerHello() {
+    this.hud.center(t('owl.steer'), t('owl.steer.sub'), 3200);
+    this.audio.whoosh();
+    this.rig.addShake(0.4);
+  }
+
+  /** the chair an owl should fly you to: on the nearest lift, on its way up, well before the top */
+  private owlTargetChair(): { lift: Lift; chair: number } | null {
+    const b = this.body;
+    let best: { lift: Lift; chair: number } | null = null;
+    let bd = Infinity;
+    for (const l of this.lifts) {
+      const s = Math.max(l.loadS + 30, Math.min(l.unloadS - 220, this.upSAt(l, b.pos.x, b.pos.z)));
+      l.seatAtS(s, 0, this.tmpSeat);
+      const d = Math.hypot(this.tmpSeat.x - b.pos.x, this.tmpSeat.z - b.pos.z);
+      if (d > bd) continue;
+      let ci = -1, cd = Infinity;
+      for (let i = 0; i < l.chairCount; i++) {
+        if (i === l.playerChair) continue;
+        const cs = l.chairS(i);
+        if (cs < l.loadS + 12 || cs > l.unloadS - 150) continue;
+        if (Math.abs(cs - s) < cd) {
+          cd = Math.abs(cs - s);
+          ci = i;
+        }
+      }
+      if (ci >= 0) {
+        bd = d;
+        best = { lift: l, chair: ci };
+      }
+    }
+    return best;
+  }
+
+  private startOwlSnatch(owl: Owl | null, target?: { lift: Lift; chair: number; seat: number }) {
+    const tg = target ?? (() => {
+      const c = this.owlTargetChair();
+      return c ? { ...c, seat: 0 } : null;
+    })();
+    if (!tg) {
+      if (owl) this.owls.release(owl);
+      return;
+    }
+    const b = this.body;
+    const o = this.owls.takeCarrier(this.renderPos, owl);
+    this.owlCarry = { owl: o, kind: 'snatch', t: 0, lift: tg.lift, chair: tg.chair, seat: tg.seat, yaw: b.yaw, pitch: 0, landing: false };
+    this.hud.center(t('owl.snatch'), t('owl.snatch.sub'), 2600);
+    this.audio.whoosh();
+    this.rig.addShake(0.4);
+    if (!target) this.mp?.owlSnatch(this.lifts.indexOf(tg.lift), tg.chair, Math.min(1, tg.lift.def.seats - 1));
+  }
+
+  /** a teammate got snatched: an owl comes for me too and flies me to the same chair */
+  owlSnatchTo(lift: number, chair: number, seat: number, name: string) {
+    const l = this.lifts[lift];
+    if (!l || this.state !== 'skiing' || this.owlCarry || this.inside || this.eagleRun || !this.liftAllowed()) return;
+    this.owlStandUp();
+    this.startOwlSnatch(null, { lift: l, chair, seat });
+    this.hud.toast(t('owl.mate', { name }), 3000);
+  }
+
+  /** high in the air: an owl catches you and puts you down a little further on (on open snow) */
+  private startOwlHop(owl: Owl | null = null, far = false): boolean {
+    const b = this.body;
+    const hf = this.world.hf;
+    const hs = Math.hypot(b.vel.x, b.vel.z);
+    let fx = hs > 1 ? b.vel.x / hs : Math.sin(b.yaw), fz = hs > 1 ? b.vel.z / hs : Math.cos(b.yaw);
+    if (far) {
+      // from a standstill: off down the hill
+      const n = hf.normal(b.pos.x, b.pos.z, new THREE.Vector3()) as THREE.Vector3;
+      const nh = Math.hypot(n.x, n.z);
+      if (nh > 0.02) {
+        fx = n.x / nh;
+        fz = n.z / nh;
+      }
+    }
+    let goal: THREE.Vector3 | null = null;
+    // open snow a bit further on: a piste, or a gap in the trees
+    const open = (x: number, z: number) => {
+      if (forestClear(hf, x, z)) return true;
+      for (const o of this.forest.hash.query(x, z, 9, this.obstacleBuf)) if (Math.hypot(x - o.x, z - o.z) < o.r + 7) return false;
+      return true;
+    };
+    for (const d of far ? [200, 160, 240, 120, 90] : [90, 120, 70, 150, 50]) {
+      for (const side of [0, 25, -25, 50, -50]) {
+        const x = b.pos.x + fx * d + fz * side, z = b.pos.z + fz * d - fx * side;
+        if (!hf.inside(x, z, 120) || hf.surfaceAt(x, z) === SURF_ROCK || hf.slopeDeg(x, z) > 34 || !open(x, z)) continue;
+        goal = new THREE.Vector3(x, hf.height(x, z), z);
+        break;
+      }
+      if (goal) break;
+    }
+    if (!goal) return false;
+    const o = this.owls.takeCarrier(this.renderPos, owl);
+    this.owlCarry = { owl: o, kind: 'hop', goal, t: 0, yaw: Math.atan2(fx, fz), pitch: 0, landing: false };
+    if (far) this.hud.center(t('owl.away.go'), t('owl.away.sub'), 2400);
+    else this.hud.center(t('owl.hop'), t('owl.hop.sub'), 2400);
+    this.audio.whoosh();
+    return true;
+  }
+
+  /** about to land on a roof: an owl grabs you and throws you off it */
+  private checkRoof() {
+    const b = this.body;
+    if (b.grounded || b.crashed || this.owlCarry || this.eagleRun || b.vel.y > 2) return;
+    const sol = this.props.solids;
+    const box = sol.inside(b.pos.x, b.pos.y, b.pos.z, 3);
+    if (!box || b.pos.y < box.top - 1.5) return;
+    const [lx, lz] = sol.local(box, b.pos.x, b.pos.z);
+    if (Math.abs(lx) > box.hw + 0.6 || Math.abs(lz) > box.hd + 0.6) return;
+    // off the side you are heading for
+    let dx = b.vel.x, dz = b.vel.z;
+    if (Math.hypot(dx, dz) < 2) {
+      dx = b.pos.x - box.x;
+      dz = b.pos.z - box.z;
+    }
+    const n = Math.hypot(dx, dz) || 1;
+    const out = Math.hypot(box.hw, box.hd) + 6;
+    const goal = new THREE.Vector3(box.x + (dx / n) * out, box.top + 3, box.z + (dz / n) * out);
+    const o = this.owls.takeCarrier(this.renderPos);
+    this.owlCarry = { owl: o, kind: 'toss', goal, t: 0, yaw: Math.atan2(dx, dz), pitch: 0, landing: false };
+    this.hud.center(t('owl.roof'), t('owl.roof.sub'), 2400);
+    this.audio.whoosh();
+    this.rig.addShake(0.3);
+  }
+
+  /** the owl lets go of you in the air: you fall with the speed you have (high up, that hurts) */
+  private owlRelease(vx: number, vy: number, vz: number) {
+    const c = this.owlCarry;
+    if (!c) return;
+    this.owls.release(c.owl);
+    this.owlCarry = null;
+    this.fallFrom(vx, vy, vz);
+  }
+
+  /** start a free fall from where the body is (after a carry, or off a chair) */
+  private fallFrom(vx: number, vy: number, vz: number) {
+    const b = this.body;
+    const hs = Math.hypot(vx, vz);
+    // never faster than a skier can be
+    const k = hs > 38 ? 38 / hs : 1;
+    b.vel.x = vx * k;
+    b.vel.y = vy;
+    b.vel.z = vz * k;
+    if (Math.hypot(b.vel.x, b.vel.z) > 1) b.yaw = Math.atan2(b.vel.x, b.vel.z);
+    b.grounded = false;
+    b.crashed = false;
+    b.gettingUp = 0;
+    b.airTime = 0;
+    b.flipActive = false;
+    b.flipAngle = 0;
+    b.airPitch = 0;
+    const g = this.world.hf.height(b.pos.x, b.pos.z);
+    if (b.pos.y < g + 0.2) b.pos.y = g + 0.2;
+    this.crashHandled = false;
+    this.acc = 0;
+    this.curPos.set(b.pos.x, b.pos.y, b.pos.z);
+    this.prevPos.copy(this.curPos);
+    this.hints.fill(-1);
+    this.updateProjections(true);
+    if (this.mode === 'free') this.freeTimerValid = false;
+  }
+
+  /** Esc while an owl has you: it drops you right here */
+  private owlDropNow() {
+    const c = this.owlCarry;
+    if (!c) return;
+    const v = c.owl.vel;
+    this.owlRelease(v.x, Math.min(v.y, 2), v.z);
+    this.hud.toast(t('owl.drop'), 1800);
+  }
+
+  private updateOwlCarry(dt: number) {
+    const c = this.owlCarry!;
+    const b = this.body;
+    const hf = this.world.hf;
+    const o = c.owl;
+    c.t += dt;
+    o.scale += (4.2 - o.scale) * Math.min(1, dt * 3);
+    const hang = 2.15 * PLAYER_SCALE + 0.1; // hands up round its talons
+    const above = new THREE.Vector3(b.pos.x, b.pos.y + hang, b.pos.z);
+    const swoop = c.kind === 'toss' ? 0.45 : 0.7;
+    if (c.t < swoop) {
+      // the swoop: the owl dives onto your shoulders, you keep flying for a moment
+      b.pos.x += b.vel.x * dt;
+      b.pos.z += b.vel.z * dt;
+      b.vel.y -= 4 * dt;
+      b.pos.y = Math.max(hf.height(b.pos.x, b.pos.z) + 0.5, b.pos.y + b.vel.y * dt);
+      const k = Math.min(1, dt * 9);
+      const before = o.pos.clone();
+      o.pos.lerp(above, Math.max(k, c.t / swoop));
+      o.vel.copy(o.pos).sub(before).multiplyScalar(1 / Math.max(dt, 0.001));
+      if (o.vel.length() > 60) o.vel.setLength(60);
+    } else if (c.kind === 'snatch') {
+      // fly to the chair (it keeps moving: home in on it)
+      const l = c.lift!;
+      l.seatTransform(c.chair!, c.seat!, this.tmpSeat, this.tmpSeatQ);
+      const goal = this.tmpSeat.clone();
+      goal.y += 0.4 + hang;
+      const to = goal.clone().sub(o.pos);
+      const d = to.length();
+      const ground = hf.height(o.pos.x, o.pos.z);
+      if (d > 30) to.y += Math.max(0, ground + 28 - o.pos.y) * 2;
+      const spd = Math.min(34, 6 + d * 1.5);
+      o.vel.lerp(to.normalize().multiplyScalar(spd), Math.min(1, dt * 2.5));
+      o.pos.addScaledVector(o.vel, dt);
+      this.owlClear(o, hang, d > 10 ? 3.5 : 0.6, d > 10, dt);
+      b.pos.x = o.pos.x;
+      b.pos.z = o.pos.z;
+      b.pos.y = Math.max(hf.height(o.pos.x, o.pos.z) + 0.3, o.pos.y - hang);
+      if (d < 1.6 || c.t > 22) {
+        this.owls.release(o);
+        this.owlCarry = null;
+        b.vel.x = b.vel.y = b.vel.z = 0;
+        this.catchChair(l, c.chair!, c.seat!);
+        return;
+      }
+    } else if (c.kind === 'hop' || c.kind === 'toss') {
+      // carry you to the goal (a bit further on / off the roof), then let go
+      const goal = c.goal!.clone();
+      goal.y += hang + (c.kind === 'hop' ? 2.5 : 0);
+      const to = goal.clone().sub(o.pos);
+      const dh = Math.hypot(to.x, to.z);
+      // over the forest stay above the trees until close
+      const ground = hf.height(o.pos.x, o.pos.z);
+      if (c.kind === 'hop' && dh > 25 && !forestClear(hf, o.pos.x, o.pos.z)) to.y += Math.max(0, ground + hang + 24 - o.pos.y) * 2;
+      const spd = c.kind === 'hop' ? Math.min(30, 8 + dh * 1.2) : 16;
+      o.vel.lerp(to.normalize().multiplyScalar(spd), Math.min(1, dt * 3));
+      o.pos.addScaledVector(o.vel, dt);
+      if (c.kind === 'hop') this.owlClear(o, hang, dh > 14 ? 3.5 : 0.8, dh > 14, dt);
+      b.pos.x = o.pos.x;
+      b.pos.z = o.pos.z;
+      b.pos.y = Math.max(hf.height(o.pos.x, o.pos.z) + 0.3, o.pos.y - hang);
+      const there = c.kind === 'hop' ? dh < 4 && b.pos.y - hf.height(b.pos.x, b.pos.z) < 5 : dh < 2.5;
+      if (there || c.t > 14) {
+        const fx = Math.sin(c.yaw), fz = Math.cos(c.yaw);
+        if (c.kind === 'hop') {
+          this.owlRelease(fx * 12, -1, fz * 12);
+          this.hud.toast(t('owl.bye'), 2000);
+        } else {
+          // the throw
+          this.owlRelease(fx * 9, 3, fz * 9);
+          this.rig.addShake(0.4);
+        }
+        return;
+      }
+    } else {
+      // steer: you fly the owl. ←/→ (A/D) turn, ↑/↓ (W/S) up and down, faster than any super jump
+      const k = (code: string) => (this.input.isKeyDown(code) ? 1 : 0);
+      const steer = Math.max(-1, Math.min(1, k('KeyA') + k('ArrowLeft') - k('KeyD') - k('ArrowRight') - this.input.padStickX));
+      const climb = Math.max(-1, Math.min(1, k('KeyW') + k('ArrowUp') - k('KeyS') - k('ArrowDown') - this.input.padStickY));
+      c.yaw += steer * 1.5 * dt;
+      // letting go (Enter): the owl heads for the nearest piste and sets you down there
+      if (c.landing) {
+        if (!c.drop) {
+          const ps = this.nearestPisteSpot();
+          c.drop = ps ? new THREE.Vector2(ps.x, ps.z) : new THREE.Vector2(o.pos.x, o.pos.z);
+        }
+        const want = Math.atan2(c.drop.x - o.pos.x, c.drop.y - o.pos.z);
+        const dy = Math.atan2(Math.sin(want - c.yaw), Math.cos(want - c.yaw));
+        c.yaw += Math.max(-1, Math.min(1, dy * 2)) * 1.6 * dt;
+      }
+      const ground = hf.height(o.pos.x, o.pos.z);
+      const forest = hf.pisteAt(o.pos.x, o.pos.z) < 0.3 && ground < RESORT.terrain.treeline + 40;
+      // skim the snow over the pistes (and your friends on them); stay over the trees in the forest
+      const floor = ground + hang + (forest ? 24 : 1.2);
+      const h = o.pos.y - ground;
+      let vy = climb * 16;
+      if (c.landing) {
+        const dd = Math.hypot(c.drop!.x - o.pos.x, c.drop!.y - o.pos.z);
+        vy = -Math.max(3, Math.min(14, (o.pos.y - hang - ground) / Math.max(dd, 20) * 30));
+      }
+      if (h > 160) vy = Math.min(vy, -4);
+      const speed = c.landing ? 30 : 75;
+      const v = new THREE.Vector3(Math.sin(c.yaw) * speed, vy, Math.cos(c.yaw) * speed);
+      o.vel.lerp(v, Math.min(1, dt * 3));
+      o.pos.addScaledVector(o.vel, dt);
+      const m = 120;
+      o.pos.x = Math.max(hf.x0 + m, Math.min(hf.x1 - m, o.pos.x));
+      o.pos.z = Math.max(hf.z0 + m, Math.min(hf.z1 - m, o.pos.z));
+      if ((!c.landing || !forestClear(hf, o.pos.x, o.pos.z)) && o.pos.y < floor) o.pos.y += (floor - o.pos.y) * Math.min(1, dt * 8);
+      b.pos.x = o.pos.x;
+      b.pos.z = o.pos.z;
+      b.pos.y = o.pos.y - hang;
+      // online: fly into the others and they go flying (you keep going)
+      if (this.mode === 'mp' && !c.landing) this.mp?.owlSweep(b.pos);
+      if (!c.landing) {
+        if (c.t > 90) c.landing = true;
+        else this.setOffer('owl.letgo', t('owl.letgo'), () => (c.landing = true));
+      }
+      if (c.landing && (b.pos.y - hf.height(b.pos.x, b.pos.z) < 1.2 || c.t > 120)) {
+        this.owls.release(o);
+        this.owlCarry = null;
+        let x = b.pos.x, z = b.pos.z;
+        if (hf.surfaceAt(x, z) === SURF_ROCK || hf.slopeDeg(x, z) > 36 || b.pos.y - hf.height(x, z) > 3) {
+          const ps = this.nearestPisteSpot();
+          if (ps) {
+            x = ps.x;
+            z = ps.z;
+          }
+        }
+        b.place(x, z, c.yaw, this.env, 12);
+        this.curPos.set(b.pos.x, b.pos.y, b.pos.z);
+        this.prevPos.copy(this.curPos);
+        this.hints.fill(-1);
+        this.updateProjections(true);
+        if (this.mode === 'free') this.freeTimerValid = false;
+        this.hud.toast(t('owl.bye'), 2600);
         return;
       }
     }
+    // the owl faces where it flies; you hang below with the wind in your face
+    const vh = Math.hypot(o.vel.x, o.vel.z);
+    if (vh > 1) o.yaw = Math.atan2(o.vel.x, o.vel.z);
+    o.pose(dt, null, true, this.simTime);
+    b.grounded = false;
+    if (c.t >= swoop) {
+      b.vel.x = o.vel.x;
+      b.vel.y = o.vel.y;
+      b.vel.z = o.vel.z;
+      if (vh > 1) b.yaw = o.yaw;
+    }
+    b.speed = o.vel.length();
+    this.curPos.set(b.pos.x, b.pos.y, b.pos.z);
+    this.prevPos.copy(this.curPos);
+    o.wild += ((c.kind === 'steer' && !c.landing ? 1 : 0) - o.wild) * Math.min(1, dt * 4);
+    this.placeModel(1);
+    if (c.t >= swoop * 0.6) this.model.pose({ ...this.pose, hang: 1, hangT: this.simTime });
+    this.rig.skiing(dt, this.skierView(), null, 0);
+    this.carryCam(o.yaw, Math.min(1, c.t / 0.8) * (c.kind === 'steer' ? 1.4 : 1));
+    for (const lift of this.lifts) lift.update(dt);
+    this.owls.update(dt, { pos: this.renderPos, vel: o.vel, height: 10, grounded: false, busy: true });
+    this.hud.setSpeed(b.speed);
+    this.hud.setAlt(b.pos.y);
+    this.showOffer();
+  }
+
+  /**
+   * keep a carrying owl (and you under it) clear of the snow: it looks ahead along its flight and climbs
+   * before the slope gets steep, instead of dragging you through the hill
+   */
+  private owlClear(o: { pos: THREE.Vector3; vel: THREE.Vector3 }, hang: number, margin: number, ahead: boolean, dt: number) {
+    const hf = this.world.hf;
+    let g = hf.height(o.pos.x, o.pos.z);
+    if (ahead) {
+      for (const tt of [0.4, 0.8, 1.3, 2, 3]) g = Math.max(g, hf.height(o.pos.x + o.vel.x * tt, o.pos.z + o.vel.z * tt));
+    }
+    const minY = g + hang + margin;
+    if (o.pos.y < minY) {
+      // climb hard (never below the snow right underneath)
+      o.pos.y += (minY - o.pos.y) * Math.min(1, dt * 5);
+      o.pos.y = Math.max(o.pos.y, hf.height(o.pos.x, o.pos.z) + hang + 0.3);
+      o.vel.y = Math.max(o.vel.y, Math.min(12, (minY - o.pos.y) * 2));
+    }
+  }
+
+  /** pull the camera back so you see the bird and you under it */
+  private carryCam(yaw: number, k: number) {
+    const b = this.body;
+    const cam = this.rig.camera;
+    const fx = Math.sin(yaw), fz = Math.cos(yaw);
+    const pos = new THREE.Vector3(b.pos.x - fx * (5 + 6 * k), cam.position.y + 1.2 * k, b.pos.z - fz * (5 + 6 * k));
+    const look = new THREE.Vector3(b.pos.x + fx * 4, b.pos.y + 1.6 + 1.2 * k, b.pos.z + fz * 4);
+    // the mouse swings the camera round you and the bird
+    this.rig.applyFreeLook(pos, look, new THREE.Vector3(b.pos.x, b.pos.y + 2.4, b.pos.z));
+    cam.position.copy(pos);
+    cam.lookAt(look);
+  }
+
+  // ------------------------------------------------------------------ the eagle (3% of games)
+  private rollEagle(force = false) {
+    this.eagleDue = force || Math.random() < 0.03 ? this.simTime + (force ? 0.5 : 20 + Math.random() * 70) : -1;
+  }
+
+  private eagleHolds() {
+    return this.eagleRun?.phase === 'climb';
+  }
+
+  /** the dive (while you ski) and the flight away (while you fall) */
+  private updateEagle(dt: number) {
+    const b = this.body;
+    const e = this.eagle;
+    const r = this.eagleRun;
+    const hf = this.world.hf;
+    if (!r) {
+      if (this.eagleDue < 0 || this.simTime < this.eagleDue) return;
+      if (!b.grounded || b.crashed || this.countdown > 0 || this.owlCarry || this.inside || this.owlChoice) return;
+      this.eagleDue = -1;
+      const hs = Math.hypot(b.vel.x, b.vel.z);
+      const fx = hs > 1 ? b.vel.x / hs : Math.sin(b.yaw), fz = hs > 1 ? b.vel.z / hs : Math.cos(b.yaw);
+      e.pos.set(b.pos.x - fx * 70 + fz * 20, b.pos.y + 75, b.pos.z - fz * 70 - fx * 20);
+      e.vel.set(fx * 20, -10, fz * 20);
+      e.root.visible = true;
+      e.glide = 1;
+      this.eagleRun = { phase: 'dive', t: 0 };
+      this.hud.center(t('eagle.come'), t('eagle.come.sub'), 2200);
+      this.audio.whoosh();
+      return;
+    }
+    r.t += dt;
+    if (r.phase === 'dive') {
+      // stoop: wings half folded, straight at where you will be, talons forward at the end
+      const goal = new THREE.Vector3(b.pos.x + b.vel.x * 0.25, b.pos.y + 1.9, b.pos.z + b.vel.z * 0.25);
+      const to = goal.clone().sub(e.pos);
+      const d = to.length();
+      e.vel.lerp(to.multiplyScalar(Math.min(60, Math.max(hsOf(b) + 12, d * 2.5)) / Math.max(d, 0.001)), Math.min(1, dt * 4));
+      e.pos.addScaledVector(e.vel, dt);
+      e.glide = 1;
+      e.reach = THREE.MathUtils.smoothstep(12 - d, 0, 9);
+      if (d < 2.6) {
+        r.phase = 'climb';
+        r.t = 0;
+        if (b.crashed) b.standUp(b.yaw);
+        this.crashHandled = true;
+        this.owlChoice = null;
+        this.hud.center(t('eagle.grab'), t('eagle.grab.sub'), 2600);
+        this.audio.growl();
+        this.rig.addShake(0.8);
+      } else if (r.t > 9 || this.state !== 'skiing') r.phase = 'away';
+    } else if (r.phase === 'away') {
+      e.vel.lerp(new THREE.Vector3(e.vel.x || 1, 14, e.vel.z || 1).setLength(26), Math.min(1, dt * 1.5));
+      e.pos.addScaledVector(e.vel, dt);
+      e.glide = 0.3;
+      e.reach = Math.max(0, e.reach - dt * 2);
+      if (r.t > 7) {
+        e.root.visible = false;
+        this.eagleRun = null;
+      }
+    }
+    const g = hf.height(e.pos.x, e.pos.z) + 1;
+    if (e.pos.y < g) e.pos.y = g;
+    e.pose(dt);
+  }
+
+  /** the eagle has you: up, up, up into the sky... */
+  private updateEagleCarry(dt: number) {
+    const r = this.eagleRun!;
+    const e = this.eagle;
+    const b = this.body;
+    const hf = this.world.hf;
+    r.t += dt;
+    const hang = 2.15 * PLAYER_SCALE + 0.2;
+    const hs = Math.hypot(e.vel.x, e.vel.z);
+    const fx = hs > 1 ? e.vel.x / hs : Math.sin(b.yaw), fz = hs > 1 ? e.vel.z / hs : Math.cos(b.yaw);
+    e.vel.lerp(new THREE.Vector3(fx * 12, 17, fz * 12), Math.min(1, dt * 1.8));
+    e.pos.addScaledVector(e.vel, dt);
+    e.glide = 0;
+    e.reach = 1;
+    e.pose(dt);
+    b.pos.x = e.pos.x;
+    b.pos.z = e.pos.z;
+    b.pos.y = e.pos.y - hang;
+    b.vel.x = e.vel.x;
+    b.vel.y = e.vel.y;
+    b.vel.z = e.vel.z;
+    b.grounded = false;
+    b.speed = e.vel.length();
+    this.curPos.set(b.pos.x, b.pos.y, b.pos.z);
+    this.prevPos.copy(this.curPos);
+    this.placeModel(1);
+    this.model.pose({ ...this.pose, hang: 1, hangT: this.simTime });
+    this.rig.skiing(dt, this.skierView(), null, 0);
+    this.carryCam(e.yaw, Math.min(1, r.t / 0.8) * 1.3);
+    for (const lift of this.lifts) lift.update(dt);
+    this.hud.setSpeed(b.speed);
+    this.hud.setAlt(b.pos.y);
+    if (b.pos.y - hf.height(b.pos.x, b.pos.z) > 85 || r.t > 7) this.eagleDrop();
+    this.showOffer();
+  }
+
+  /** ...and down you go (a wipeout, whatever you do) */
+  private eagleDrop() {
+    const r = this.eagleRun;
+    if (!r || r.phase !== 'climb') return;
+    r.phase = 'away';
+    r.t = 0;
+    const e = this.eagle;
+    this.fallFrom(e.vel.x * 0.4, 0, e.vel.z * 0.4);
+    this.body.wipeoutOnLanding = true;
+    this.hud.center(t('eagle.drop'), '', 2000);
+    this.audio.whoosh();
+  }
+
+  // ------------------------------------------------------------------ off the chair
+  /** Esc on the lift: jump off right where you are (low down you land it, high up you wipe out) */
+  private jumpOffLift() {
+    if (this.skipping) return;
+    const ride = this.ride;
+    const bd = this.boarding;
+    const l = ride?.lift ?? bd?.lift ?? null;
+    if (!l && !this.mpLift) return;
+    const ml = this.mpLift;
+    this.mpLift = null;
+    this.boarding = null;
+    this.liftMult = 1;
+    this.liftHud.show(false);
+    this.hud.prompt(null);
+    if (ml) {
+      this.timedRoute = ml.route;
+      this.liftGuide = true;
+    }
+    if (!ride || !l) {
+      // still waiting at the station: just ski away
+      const p = this.curPos.clone();
+      this.spawn(p.x, p.z, this.body.yaw, 0);
+      return;
+    }
+    l.playerChair = -1;
+    this.ride = null;
+    const pos = new THREE.Vector3();
+    const q = new THREE.Quaternion();
+    l.seatTransform(ride.chair, ride.seat, pos, q);
+    const yaw = new THREE.Euler().setFromQuaternion(q, 'YXZ').y;
+    // the chair's own speed comes with you
+    const sp = Math.min(6, l.def.lineSpeed);
+    this.spawn(pos.x, pos.z, yaw, 0);
+    const b = this.body;
+    b.pos.x = pos.x;
+    b.pos.z = pos.z;
+    b.pos.y = Math.max(pos.y - 0.4, this.world.hf.height(pos.x, pos.z) + 0.2);
+    this.fallFrom(Math.sin(yaw) * sp, 0.5, Math.cos(yaw) * sp);
+    this.renderPos.copy(this.curPos);
+    this.audio.whoosh();
+    this.hud.toast(t('lift.jumpedOff'), 1800);
+  }
+
+  // ------------------------------------------------------------------ inside a house
+  private checkHouseDoor() {
+    const b = this.body;
+    if (b.crashed || !b.grounded || Math.hypot(b.vel.x, b.vel.z) > 5) return;
+    const box = this.props.solids.doorNear(b.pos.x, b.pos.z, 3.2);
+    if (box) this.setOffer('house', t('in.enter'), () => this.enterHouse(box));
+  }
+
+  private enterHouse(box: SolidBox) {
+    const b = this.body;
+    const room = new Interior(
+      {
+        toast: (s) => this.hud.toast(s, 2600),
+        sound: (k) => (k === 'bell' ? this.audio.bell() : k === 'clunk' ? this.audio.clunk() : this.audio.click()),
+        text: (k) => t(k as never),
+      },
+      box.color,
+    );
+    room.enter();
+    // when you come out you face away from the house
+    this.inside = { room, box, x: b.pos.x, z: b.pos.z, yaw: Math.atan2(b.pos.x - box.x, b.pos.z - box.z) };
+    b.vel.x = b.vel.y = b.vel.z = 0;
+    this.audio.clunk();
+    this.hud.toast(t('in.help'), 3600);
+  }
+
+  private leaveHouse() {
+    const io = this.inside;
+    if (!io) return;
+    io.room.dispose();
+    this.inside = null;
+    const b = this.body;
+    // step out a little away from the wall
+    const ax = Math.sin(io.yaw), az = Math.cos(io.yaw);
+    let x = io.x, z = io.z;
+    for (let k = 0; k < 10 && this.props.solids.hit(x, b.pos.y, z, 0.8); k++) {
+      x += ax;
+      z += az;
+    }
+    b.place(x, z, io.yaw, this.env, 0);
+    this.curPos.set(b.pos.x, b.pos.y, b.pos.z);
+    this.prevPos.copy(this.curPos);
+    this.rig.reset();
+    this.audio.clunk();
+  }
+
+  private updateInside(dt: number) {
+    const io = this.inside!;
+    io.room.update(dt, this.rig.camera.aspect);
+    for (const lift of this.lifts) lift.update(dt);
+    const a = io.room.action();
+    if (a === 'door') this.setOffer('in.door', t('in.exit'), () => this.leaveHouse());
+    else if (a) this.setOffer('in.' + a + (io.room.holding ?? ''), t(('in.' + a) as never), () => io.room.act(a));
+    this.hud.setSpeed(0);
+    this.showOffer();
+  }
+
+  // ------------------------------------------------------------------ Enter offers (an on-screen button too)
+  private setOffer(key: string, label: string, run: () => void, hot?: string) {
+    if (this.offerNext.length < 3 && !this.offerNext.some((o) => o.key === key)) this.offerNext.push({ key, label, run, hot });
+  }
+
+  /** show the offers chosen this frame (or hide the buttons). The first one is Enter, the others their own key */
+  private showOffer() {
+    const list = this.offerNext.filter((o, i) => i === 0 || o.hot);
+    this.offerNext = [];
+    this.offerCur = this.state === 'skiing' ? list : [];
+    const el = this.offerBox;
+    if (!this.offerCur.length) {
+      el.classList.add('hidden');
+      this.offerShownKey = '';
+      return;
+    }
+    const key = this.offerCur.map((o) => o.key).join('|');
+    if (this.offerShownKey !== key) {
+      this.offerShownKey = key;
+      el.replaceChildren(...this.offerCur.map((o, i) => {
+        const caps = [h('span', { class: 'kc' }, i === 0 ? 'Enter' : keyLabel(o.hot ?? ''))];
+        if (i === 0 && o.hot) caps.push(h('span', { class: 'kc' }, keyLabel(o.hot)));
+        return h('button', { class: 'act-offer glass', onclick: () => this.takeOffer(o) }, ...caps, h('span', null, o.label));
+      }));
+      this.audio.click();
+    }
+    el.classList.remove('hidden');
+  }
+
+  private takeOffer(o: Offer | undefined) {
+    if (!o || this.state !== 'skiing' || this.paused || this.menus.isOpen) return;
+    this.offerCur = [];
+    this.offerShownKey = '';
+    this.offerBox.classList.add('hidden');
+    o.run();
   }
 
   // ======================================================== free ride day
@@ -2173,7 +3396,7 @@ export class Game {
   }
 
   /** you skied into a lift station (or jumped into a chair): ride it, and the next one if the run starts higher */
-  private enterLift(first: Lift) {
+  private enterLift(first: Lift, at?: number) {
     this.liftAt = -1;
     this.liftGuide = false;
     const park = this.parkish();
@@ -2184,11 +3407,11 @@ export class Game {
     // the real lifts take minutes: here they run fast enough that a ride takes about half a minute
     const base = Math.max(1, total / MP_LIFT_SECONDS);
     this.mpLift = { chain, i: 0, base, fast: false, route: this.timedRoute, park };
-    this.mpBoard(first, true);
+    this.mpBoard(first, true, at);
     this.hud.toast(t('mp.lift.ride'), 2600);
   }
 
-  private mpBoard(l: Lift, glide: boolean) {
+  private mpBoard(l: Lift, glide: boolean, at?: number) {
     const ml = this.mpLift!;
     if (!glide) {
       const z = l.loadZone;
@@ -2196,7 +3419,7 @@ export class Game {
       this.body.yaw = l.yawUp;
     }
     const tm = this.mpTiming;
-    this.startBoarding(l);
+    this.startBoarding(l, at);
     // startBoarding forgets the run: online we keep it for the next lap
     this.timedRoute = ml.route;
     this.mpTiming = tm;
@@ -2220,8 +3443,9 @@ export class Game {
     const ml = this.mpLift!;
     ml.i++;
     if (ml.i < ml.chain.length) {
+      // (time trials and the park ride these lift chains too: not only online)
       this.fade(t('mp.lift.transfer'), () => {
-        if (this.mpLift !== ml || this.mode !== 'mp') return;
+        if (this.mpLift !== ml || this.state !== 'lift') return;
         this.mpBoard(ml.chain[ml.i], false);
       });
       return;
@@ -2274,7 +3498,7 @@ export class Game {
     this.hud.toast(t('toast.speed', { x: this.liftMult }));
   }
 
-  private startBoarding(l: Lift) {
+  private startBoarding(l: Lift, at?: number, down = false) {
     if (this.vertSinceLift > 80) {
       this.dayStats.runs++;
       if (this.mode === 'free' && !this.freeTimerValid) this.lifetime.runs++;
@@ -2297,9 +3521,10 @@ export class Game {
     this.streaks.update(0, 0);
     const seat = l.def.seats - 1;
     const to = new THREE.Vector3();
-    const yaw = l.seatAtS(l.loadS, seat, to);
+    const s = at ?? l.loadS;
+    const yaw = l.seatAtS(s, seat, to);
     to.y = this.world.hf.height(to.x, to.z);
-    this.boarding = { lift: l, phase: 'glide', t: 0, from: this.curPos.clone(), to, yaw, chair: -1, seat };
+    this.boarding = { lift: l, phase: 'glide', t: 0, from: this.curPos.clone(), to, yaw, chair: -1, seat, s, down };
     if (l === this.lifts[0]) this.continueUp = true;
     this.liftHud.show(true);
     this.setLiftHudStatic(l);
@@ -2336,15 +3561,16 @@ export class Game {
       this.body.yaw += dy * Math.min(1, dt * 4);
       if (k >= 1) {
         bd.phase = 'wait';
-        bd.chair = l.nextChair(1.2).index;
+        bd.chair = this.nextChairAt(l, bd.s, 1.2);
       }
       this.hud.prompt(t('lift.boarding'));
     } else {
       const ph = ((l.chairPhase(bd.chair) % l.period) + l.period) % l.period;
-      const tl = l.timeAt(l.loadS);
+      const tl = l.timeAt(bd.s);
       const wait = tl - ph;
       this.hud.prompt(l.def.type === 'fixed' && wait < 4 ? t('lift.boardMoving') : t('lift.boarding'));
-      if (wait <= 0 && wait > -l.period / 2) {
+      // the chair is here (or something went odd with the timing: never wait forever)
+      if ((wait <= 0 && wait > -l.period / 2) || bd.t > 2.2 + l.interval * 2 + 6) {
         this.attachChair(bd);
         return;
       }
@@ -2365,7 +3591,9 @@ export class Game {
   private attachChair(bd: Boarding) {
     const l = bd.lift;
     this.boarding = null;
-    this.ride = { lift: l, chair: bd.chair, seat: bd.seat, lastS: l.chairS(bd.chair), lastClunk: 0 };
+    this.ride = { lift: l, chair: bd.chair, seat: bd.seat, lastS: l.chairS(bd.chair), lastClunk: 0, down: bd.down };
+    // down rides outside free ride run quick too
+    if (bd.down && this.mode !== 'free' && this.mode !== 'school') this.liftMult = Math.max(1, l.rideTotal() / MP_LIFT_SECONDS);
     l.playerChair = bd.chair;
     this.state = 'lift';
     if (this.mpLift) this.liftMult = this.mpLift.base * (this.mpLift.fast ? 2 : 1);
@@ -2383,9 +3611,18 @@ export class Game {
     // between two chairs (the fade to the next lift) there is nothing to ride
     if (!this.ride) {
       for (const lift of this.lifts) lift.update(dt);
+      // never stuck between two chairs: if the next lift never comes, off at the top of the last one
+      this.limboT += dt;
+      if (this.limboT > 3 && !this.skipping) {
+        this.limboT = 0;
+        this.mpLift = null;
+        this.unloadAt(this.lastLift ?? this.lifts[0], false);
+      }
       return;
     }
+    this.limboT = 0;
     const ride = this.ride;
+    this.lastLift = ride.lift;
     const l = ride.lift;
     const mult = this.liftMult;
     const dl = dt * mult;
@@ -2427,12 +3664,26 @@ export class Game {
       }
     }
     ride.lastS = s;
-    this.rig.lift(dt, pos, e.y, l.u, this.input.dragX + this.input.padLookX * 12, this.input.dragY + this.input.padLookY * 12);
-    const remaining = l.remaining(ride.chair);
+    const ml = this.settings.mouseLook && !this.menus.isOpen && !this.paused;
+    const lx = ml ? this.input.mouseX * (this.settings.mouseSens || 1) * 0.8 : this.input.dragX;
+    const ly = (ml ? this.input.mouseY * (this.settings.mouseSens || 1) * 0.8 : this.input.dragY) * (ml && this.settings.invertY ? -1 : 1);
+    this.rig.lift(dt, pos, e.y, l.u, lx + this.input.padLookX * 12, ly + this.input.padLookY * 12);
+    const remaining = ride.down ? this.downRemaining(l, ride.chair) : l.remaining(ride.chair);
     const total = l.rideTotal();
     const extra = l === this.lifts[0] && this.continueUp && this.mode === 'free' ? 90 + this.lifts[1].rideTotal() + this.lifts[1].interval / 2 : 0;
-    this.updateLiftHud(l, 1 - remaining / total, remaining + extra);
-    if (remaining <= 0.01) this.arrive();
+    // a fast lift can step right past the top in one frame (the time left then jumps to a whole loop)
+    const passed = ride.lastRem !== undefined && ride.lastRem < 12 && remaining > ride.lastRem + 5;
+    ride.lastRem = remaining;
+    this.updateLiftHud(l, Math.max(0, Math.min(1, 1 - remaining / total)), passed ? 0 : remaining + extra);
+    if (remaining <= 0.01 || passed) this.arrive();
+  }
+
+  /** seconds left on a ride down (to just before the bottom bullwheel) */
+  private downRemaining(l: Lift, chair: number): number {
+    const ph = ((l.chairPhase(chair) % l.period) + l.period) % l.period;
+    let r = l.timeAt(l.loop - 14) - ph;
+    if (r < -1) r += l.period;
+    return Math.max(0, r);
   }
 
   private updateLiftHud(l: Lift, progress: number, etaLiftSeconds: number) {
@@ -2456,6 +3707,10 @@ export class Game {
     l.playerChair = -1;
     this.ride = null;
     this.audio.bell();
+    if (ride.down) {
+      this.unloadBottom(l);
+      return;
+    }
     if (this.mpLift) {
       this.mpLiftNext();
       return;
@@ -2504,6 +3759,7 @@ export class Game {
     this.liftHud.show(false);
     this.liftMult = 1;
     this.spawn(x, z, yaw, 5);
+    this.unloadedAt = this.simTime;
     this.setCheckpoint(x, z, yaw, -1, 0);
     this.lastCheckpointS.fill(-1);
     if (!quiet) this.hud.toast(t('lift.arrive'));
@@ -2673,9 +3929,15 @@ export class Game {
 
   private updateWorldVisuals(dt: number, frozen: boolean) {
     const cam = this.rig.camera.position;
-    if (!this.photo && this.state !== 'title') {
-      this.day.setTime(this.clock);
-      this.props.setWindowGlow(this.windowGlow(this.clock));
+    // other skiers on the runs: on a free day, in ski school, on the title flyover, and from any chairlift
+    // (never in a race or time trial, where they'd look like rivals)
+    this.pisteSkiers.enabled = this.state === 'title' || this.mode === 'free' || this.mode === 'school' || (this.riding && this.mode !== 'mp');
+    if (!frozen) this.pisteSkiers.update(dt);
+    const tod = this.settings.timeOfDay;
+    if (!this.photo) {
+      const m = tod >= 0 ? tod : this.clock;
+      this.day.setTime(m);
+      this.props.setWindowGlow(this.windowGlow(m));
     }
     this.day.follow(this.state === 'title' ? this.rig.camera.position.clone().add(new THREE.Vector3(0, -40, 0)) : this.renderPos);
     this.terrain.update(cam, 3);
@@ -2758,6 +4020,10 @@ export class Game {
 
   private render(force = false) {
     void force;
+    if (this.inside && this.state === 'skiing') {
+      this.renderer.render(this.inside.room.scene, this.inside.room.camera);
+      return;
+    }
     const dof = this.photo && this.photoState.aperture > 0;
     if (this.useBloom || dof) {
       this.ensureComposer();
@@ -2774,6 +4040,15 @@ export class Game {
       this.renderer.render(this.scene, this.rig.camera);
     }
   }
+}
+
+/** open snow here (no forest under you) */
+function hsOf(b: { vel: { x: number; z: number } }) {
+  return Math.hypot(b.vel.x, b.vel.z);
+}
+
+function forestClear(hf: import('../world/heightfield').Heightfield, x: number, z: number) {
+  return hf.pisteAt(x, z) > 0.3 || hf.height(x, z) > RESORT.terrain.treeline + 40;
 }
 
 export type { Action };

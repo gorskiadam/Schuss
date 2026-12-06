@@ -1042,6 +1042,22 @@ export class Multiplayer {
       case 'ping':
         this.onPing(id);
         break;
+      case 'owl':
+        // a teammate was snatched by an owl: one comes for me too, to the same chair
+        if (!me && isTeamKind(this.kind) && !this.rivals(id, room.me)) this.g.owlSnatchTo(e.lift, e.chair, e.seat, this.name(id));
+        break;
+      case 'owlhit': {
+        // someone's owl flew into a player: if it's me (or my bot, on the host), down we go
+        if (me) break;
+        if (e.who === room.me) {
+          if (!this.g.body.crashed) {
+            this.g.body.crash('player' as CrashReason);
+            this.g.hud.center(t('owl.knockedOut'), t('mp.by', { name: this.name(id) }), 2000);
+            this.g.rig.addShake(1);
+          }
+        } else if (room.isHost) this.bots.get(e.who)?.knock();
+        break;
+      }
       case 'emote': {
         const tg = me ? this.selfBubble : this.tags.get(id);
         if (tg) {
@@ -1107,6 +1123,30 @@ export class Multiplayer {
     this.panelKey = '';
   }
 
+  private owlHitCool = new Map<string, number>();
+  /** I'm flying an owl low over the snow: whoever it flies into goes down (they find out from the event) */
+  owlSweep(p: { x: number; y: number; z: number }) {
+    const room = this.room;
+    if (!room || !this.info) return;
+    const now = performance.now();
+    for (const [id, r] of this.remotes) {
+      if (!r.snap || r.out || r.finished || r.crashed || r.silence() > 1.5) continue;
+      const q = r.predicted;
+      if (Math.hypot(q.x - p.x, q.z - p.z) > 3.2 || Math.abs(q.y - p.y) > 3) continue;
+      if ((this.owlHitCool.get(id) ?? 0) > now) continue;
+      this.owlHitCool.set(id, now + 2500);
+      room.sendEvent({ e: 'owlhit', who: id });
+      this.g.hud.toast(t('owl.knocked', { name: this.name(id) }), 2400);
+      this.g.audio.bump();
+      this.g.rig.addShake(0.4);
+    }
+  }
+
+  /** an owl is flying me to a chair: my teammates follow on the same chair (team modes) */
+  owlSnatch(lift: number, chair: number, seat: number) {
+    if (this.room && this.info && isTeamKind(this.kind)) this.room.sendEvent({ e: 'owl', lift, chair, seat });
+  }
+
   /** M: a trail on the snow leads the others to us (teammates only in team modes) */
   ping() {
     if (!this.room || !this.info) return;
@@ -1122,8 +1162,22 @@ export class Multiplayer {
     const room = this.room;
     if (!room || !this.info) return;
     if (id === room.me) {
-      // straight away on my screen too: lines to the people who now see my trail
+      // straight away on my screen too: lines to the people who now see my trail, and a trail on the snow
+      // from me to each of my teammates (it works both ways; never to the other team)
       this.myPingUntil = performance.now() + PING_SECONDS * 1000;
+      if (isTeamKind(this.kind)) {
+        for (const [rid, r] of this.remotes) {
+          const rp = room.player(rid);
+          if (!rp || !r.snap || this.rivals(rid, room.me) || !this.info.order.includes(rid)) continue;
+          let tr = this.pings.get(rid);
+          if (!tr) {
+            tr = new PingTrail(jacketCss(this.jacketOf(rp)));
+            this.pings.set(rid, tr);
+            this.g.scene.add(tr.mesh);
+          }
+          tr.until = performance.now() + PING_SECONDS * 1000;
+        }
+      }
       this.g.hud.toast(t(isTeamKind(this.kind) ? 'mp.ping.sentTeam' : 'mp.ping.sent'), 2200);
       this.g.audio.click();
       return;
@@ -1163,7 +1217,7 @@ export class Multiplayer {
       const color = jacketCss(this.jacketOf(p), this.wolfOf(id));
       const mate = team && !this.rivals(id, room.me);
       const ping = this.pings.has(id);
-      dots.push({ id, x: r.pos.x, z: r.pos.z, color, mate, ping });
+      dots.push({ id, x: r.pos.x, z: r.pos.z, color, mate, ping, bot: !!p.bot, initial: p.name });
       if (ping) lines.push({ x: r.pos.x, z: r.pos.z, color });
       // I pinged: a line to everyone who sees my trail
       else if (mine && (!team || mate)) lines.push({ x: r.pos.x, z: r.pos.z, color: '#ffffff' });

@@ -18,6 +18,10 @@ export interface MiniDot {
   mate: boolean;
   /** this player pinged: pulse + a line to them */
   ping: boolean;
+  /** a bot: a small faded dot (the people you play with come first) */
+  bot?: boolean;
+  /** shown inside a human's dot */
+  initial?: string;
 }
 
 export class MiniMap {
@@ -138,14 +142,23 @@ export class MiniMap {
       let g = this.dots.get(o.id);
       if (!g) {
         g = svg('g', {}) as SVGGElement;
-        g.append(svg('circle', { class: 'pulse', r: 4, fill: 'none', 'stroke-width': 2 }), svg('circle', { class: 'dot', r: 3.4, 'stroke-width': 1.2 }));
+        g.append(
+          svg('circle', { class: 'pulse', r: 4, fill: 'none', 'stroke-width': 2 }),
+          svg('circle', { class: 'dot', r: 3.4, 'stroke-width': 1.2 }),
+          svg('text', { 'text-anchor': 'middle', 'dominant-baseline': 'central', 'font-size': 6.5, 'font-weight': 800, fill: '#fff', 'pointer-events': 'none' }),
+        );
         this.dots.set(o.id, g);
-        this.dotLayer.append(g);
+        // humans on top of the bots
+        if (o.bot) this.dotLayer.prepend(g);
+        else this.dotLayer.append(g);
       }
-      const [pulse, dot] = g.children as unknown as SVGElement[];
+      const [pulse, dot, label] = g.children as unknown as SVGElement[];
       dot.setAttribute('fill', o.color);
-      dot.setAttribute('r', o.mate ? '4.2' : '3');
-      dot.setAttribute('stroke', o.mate ? '#fff' : 'rgba(0,0,0,0.5)');
+      dot.setAttribute('r', o.bot ? (o.mate ? '2.8' : '2.2') : o.mate ? '5.6' : '4.6');
+      dot.setAttribute('stroke', o.mate ? '#fff' : o.bot ? 'rgba(0,0,0,0.35)' : 'rgba(0,0,0,0.75)');
+      dot.setAttribute('stroke-width', o.mate && !o.bot ? '1.8' : '1.2');
+      g.setAttribute('opacity', o.bot && !o.ping ? '0.6' : '1');
+      label.textContent = o.bot ? '' : (o.initial ?? '').slice(0, 1).toUpperCase();
       pulse.setAttribute('stroke', o.color);
       const ph = (time * 1.4) % 1;
       pulse.setAttribute('r', o.ping ? (5 + ph * 10).toFixed(1) : '0');

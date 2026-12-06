@@ -228,9 +228,11 @@ describe('arrow-combo flips', () => {
     expect(r.crashed).toBe(false);
     expect(r.jump?.flips).toBe(1);
   });
-  it('ignoring the balance (no W/S) ends in a wipeout', () => {
+  it('no balancing needed: a flip with no other keys lands clean', () => {
     const r = flipRun(false, -1);
-    expect(r.crashed).toBe(true);
+    expect(r.started).toBe(true);
+    expect(r.crashed).toBe(false);
+    expect(r.jump?.flips).toBe(-1);
   });
   it('cannot start a flip on the ground', () => {
     const env = plane(5);
@@ -270,5 +272,35 @@ describe('super jump and air drift', () => {
     for (let i = 0; i < 90; i++) b.step(1 / 120, { ...idle, airX: 1 }, env);
     expect(Math.abs(b.pos.x - x0)).toBeGreaterThan(1.5);
     expect(Math.hypot(b.vel.x, b.vel.z)).toBeLessThan(sp0 + 0.5);
+  });
+});
+
+describe('forgiving landings', () => {
+  const idle = { steer: 0, push: false, brake: false, tuck: false, jumpHeld: false };
+  it('a straight super jump lands clean, even onto flatter snow and holding ↑ / W', () => {
+    for (const a of [5, 15, 25]) {
+      const env = plane(a);
+      const b = new SkierBody();
+      b.place(0, 0, 0, env, 15);
+      for (let i = 0; i < 30; i++) b.step(1 / 120, idle, env);
+      b.superJump(env);
+      for (let i = 0; i < 1200 && !(b.grounded && i > 30); i++) b.step(1 / 120, { ...idle, push: i % 50 < 25 }, env);
+      expect(b.crashed).toBe(false);
+    }
+  });
+  it('a roughly balanced backflip off a super jump lands', () => {
+    const env = plane(12);
+    const b = new SkierBody();
+    b.place(0, 0, 0, env, 14);
+    for (let i = 0; i < 30; i++) b.step(1 / 120, idle, env);
+    b.superJump(env);
+    for (let i = 0; i < 10; i++) b.step(1 / 120, idle, env);
+    b.startFlip(-1, env);
+    for (let i = 0; i < 1200 && !b.grounded; i++) {
+      // a sloppy player: only reacts when it's already well off
+      const airBal = Math.abs(b.balance) > 0.35 ? Math.sign(b.balance) : 0;
+      b.step(1 / 120, { ...idle, airBal }, env);
+    }
+    expect(b.crashed).toBe(false);
   });
 });

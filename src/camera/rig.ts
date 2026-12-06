@@ -26,6 +26,7 @@ export class CameraRig {
   skiCam: SkiCam = 'chase';
   liftCam: LiftCam = 'chair';
   private pos = new THREE.Vector3();
+  private tmpHead = new THREE.Vector3();
   private look = new THREE.Vector3();
   private smYaw = 0;
   private shakeT = 0;
@@ -34,6 +35,9 @@ export class CameraRig {
   private tvValid = false;
   lookYaw = 0;
   lookPitch = 0;
+  /** mouse look while skiing / flying: swing the camera round you (rad) */
+  freeYaw = 0;
+  freePitch = 0;
   bump = 0;
   private camOffset = new THREE.Vector3(0, 2, -5);
   private lookOffset = new THREE.Vector3(0, 1, 3);
@@ -51,10 +55,59 @@ export class CameraRig {
     this.tvValid = false;
     this.lookYaw = 0;
     this.lookPitch = 0;
+    this.freeYaw = 0;
+    this.freePitch = 0;
+  }
+
+  /**
+   * Mouse look: orbit the camera round the head by freeYaw, and tilt the view by freePitch
+   * (up: the camera drops and you see the sky; down: it rises and you look at the snow).
+   */
+  applyFreeLook(pos: THREE.Vector3, look: THREE.Vector3, head: THREE.Vector3) {
+    if (Math.abs(this.freeYaw) < 1e-3 && Math.abs(this.freePitch) < 1e-3) return;
+    const Y = new THREE.Vector3(0, 1, 0);
+    const off = pos.clone().sub(head);
+    const d = off.length();
+    if (d < 0.6) {
+      // first person: just turn the head
+      const dir = look.clone().sub(pos);
+      const dl = dir.length() || 1;
+      dir.applyAxisAngle(Y, this.freeYaw);
+      const hd = Math.hypot(dir.x, dir.z) || 1;
+      const el = THREE.MathUtils.clamp(Math.atan2(dir.y, hd) + this.freePitch, -1.4, 1.4);
+      look.set(pos.x + (dir.x / hd) * Math.cos(el) * dl, pos.y + Math.sin(el) * dl, pos.z + (dir.z / hd) * Math.cos(el) * dl);
+      return;
+    }
+    off.applyAxisAngle(Y, this.freeYaw);
+    const hd = Math.hypot(off.x, off.z) || 1;
+    const el = THREE.MathUtils.clamp(Math.atan2(off.y, hd) - this.freePitch * 0.55, -0.12, 1.4);
+    pos.set(head.x + (off.x / hd) * Math.cos(el) * d, head.y + Math.sin(el) * d, head.z + (off.z / hd) * Math.cos(el) * d);
+    this.groundClamp(pos, 0.7);
+    const lo = look.clone().sub(head).applyAxisAngle(Y, this.freeYaw);
+    look.copy(head).add(lo);
+    // tilt the view itself too, so you can look right up at the sky or down at your skis
+    look.y += Math.tan(THREE.MathUtils.clamp(this.freePitch, -1.2, 1.2)) * Math.max(3, pos.distanceTo(look)) * 0.7;
   }
 
   addShake(a: number) {
     if (!this.reduceMotion) this.shakeAmp = Math.min(1.5, this.shakeAmp + a);
+  }
+
+  /** solid buildings: the camera never goes inside one */
+  solid: ((x: number, y: number, z: number) => boolean) | null = null;
+
+  /** pull the camera toward the target until it is out of any building */
+  private keepOutOfSolids(p: THREE.Vector3, target: THREE.Vector3) {
+    if (!this.solid || !this.solid(p.x, p.y, p.z)) return;
+    const d = p.clone().sub(target);
+    for (let k = 1; k <= 12; k++) {
+      const f = 1 - k / 12;
+      const x = target.x + d.x * f, y = target.y + d.y * f, z = target.z + d.z * f;
+      if (!this.solid(x, y, z) || k === 12) {
+        p.set(x, y, z);
+        return;
+      }
+    }
   }
 
   private groundClamp(p: THREE.Vector3, min = 1.2) {
@@ -125,7 +178,9 @@ export class CameraRig {
     this.lookOffset.lerp(target.clone().sub(s.pos), this.initialized ? Math.min(1, dt * 12) : 1);
     this.pos.copy(s.pos).add(this.camOffset);
     this.groundClamp(this.pos, 1.0);
+    this.keepOutOfSolids(this.pos, this.tmpHead.copy(s.pos).setY(s.pos.y + 1.4));
     this.look.copy(s.pos).add(this.lookOffset);
+    this.applyFreeLook(this.pos, this.look, this.tmpHead.copy(s.pos).setY(s.pos.y + 1.4));
     cam.position.copy(this.pos);
     // shake at high speed
     const shake = this.reduceMotion ? 0 : Math.max(0, speedKmh - 70) / 90 * 0.05 + this.shakeAmp * 0.18;

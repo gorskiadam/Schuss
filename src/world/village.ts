@@ -7,7 +7,6 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 import { LIFTS, LANDMARKS, RESORT, type ResortId } from '../data/course';
 import { mulberry32, hashString } from '../core/noise';
 import type { WorldData } from './terrainGen';
-import type { Obstacle } from './trees';
 
 export type VillageStyle = 'tyrol' | 'italian' | 'savoy';
 
@@ -199,13 +198,109 @@ function roofGeo(w: number, d: number, h: number) {
   return g;
 }
 
+/** a solid box of a building (oriented with the house), for the skier and the camera */
+export interface SolidBox {
+  x: number;
+  z: number;
+  /** cos / sin of the house yaw */
+  c: number;
+  s: number;
+  hw: number;
+  hd: number;
+  y0: number;
+  top: number;
+  /** you can walk in (houses and hotels) */
+  door: boolean;
+  /** wall colour of the house (for its interior) */
+  color: number;
+}
+
+/** the village's walls as boxes: much tighter than circles, and nothing to slip through at the corners */
+export class VillageSolids {
+  readonly boxes: SolidBox[] = [];
+  private cell = 32;
+  private map = new Map<number, SolidBox[]>();
+
+  add(b: SolidBox) {
+    this.boxes.push(b);
+    const r = Math.hypot(b.hw, b.hd);
+    for (let ix = Math.floor((b.x - r) / this.cell); ix <= Math.floor((b.x + r) / this.cell); ix++) {
+      for (let iz = Math.floor((b.z - r) / this.cell); iz <= Math.floor((b.z + r) / this.cell); iz++) {
+        const k = (ix + 2000) * 10000 + iz + 2000;
+        let l = this.map.get(k);
+        if (!l) this.map.set(k, (l = []));
+        l.push(b);
+      }
+    }
+  }
+
+  near(x: number, z: number): SolidBox[] {
+    return this.map.get((Math.floor(x / this.cell) + 2000) * 10000 + Math.floor(z / this.cell) + 2000) ?? [];
+  }
+
+  /** local coordinates of a world point in a box */
+  local(b: SolidBox, x: number, z: number): [number, number] {
+    const dx = x - b.x, dz = z - b.z;
+    return [dx * b.c - dz * b.s, dx * b.s + dz * b.c];
+  }
+
+  /** the point is inside a building (with a margin) */
+  inside(x: number, y: number, z: number, m = 0): SolidBox | null {
+    for (const b of this.near(x, z)) {
+      if (y > b.top + m || y < b.y0 - 3) continue;
+      const [lx, lz] = this.local(b, x, z);
+      if (Math.abs(lx) < b.hw + m && Math.abs(lz) < b.hd + m) return b;
+    }
+    return null;
+  }
+
+  /** push-out for a skier of radius r at foot height y: normal, depth (or null) */
+  hit(x: number, y: number, z: number, r: number): { nx: number; nz: number; depth: number } | null {
+    for (const b of this.near(x, z)) {
+      if (y > b.top - 0.2) continue;
+      const [lx, lz] = this.local(b, x, z);
+      const ox = b.hw + r - Math.abs(lx), oz = b.hd + r - Math.abs(lz);
+      if (ox <= 0 || oz <= 0) continue;
+      // out through the nearest wall
+      let ax = 0, az = 0, depth: number;
+      if (ox < oz) {
+        ax = Math.sign(lx) || 1;
+        depth = ox;
+      } else {
+        az = Math.sign(lz) || 1;
+        depth = oz;
+      }
+      // local -> world (rotation by yaw)
+      return { nx: ax * b.c + az * b.s, nz: -ax * b.s + az * b.c, depth };
+    }
+    return null;
+  }
+
+  /** the nearest door-able house within d metres of its walls, and where you stand */
+  doorNear(x: number, z: number, d: number): SolidBox | null {
+    let best: SolidBox | null = null, bd = d;
+    for (const b of this.near(x, z)) {
+      if (!b.door) continue;
+      const [lx, lz] = this.local(b, x, z);
+      const ex = Math.max(0, Math.abs(lx) - b.hw), ez = Math.max(0, Math.abs(lz) - b.hd);
+      const e = Math.hypot(ex, ez);
+      if (e < bd) {
+        bd = e;
+        best = b;
+      }
+    }
+    return best;
+  }
+}
+
 export interface VillageBuild {
   group: THREE.Group;
   windows: THREE.MeshStandardMaterial;
+  solids: VillageSolids;
 }
 
 /** build the village meshes (a handful of merged meshes) and add its walls to the obstacles */
-export function buildVillage(world: WorldData, obstacles: Obstacle[]): VillageBuild {
+export function buildVillage(world: WorldData): VillageBuild {
   const hf = world.hf;
   const st = villageStyle();
   const houses = villageLayout(world);
@@ -214,6 +309,7 @@ export function buildVillage(world: WorldData, obstacles: Obstacle[]): VillageBu
   const H = new THREE.Matrix4();
   const rnd = mulberry32(hashString('village.look.' + RESORT.id));
   const FLOOR = 2.9;
+  const solids = new VillageSolids();
   for (const hs of houses) {
     // sit on the lowest corner so nothing floats on a slope
     const c = Math.cos(hs.yaw), sn = Math.sin(hs.yaw);
@@ -224,15 +320,22 @@ export function buildVillage(world: WorldData, obstacles: Obstacle[]): VillageBu
       y0 = Math.min(y0, hf.height(wx, wz));
     }
     H.compose(new THREE.Vector3(hs.x, y0, hs.z), new THREE.Quaternion().setFromEuler(new THREE.Euler(0, hs.yaw, 0)), new THREE.Vector3(1, 1, 1));
-    // walls into the ground collide
-    const n = Math.max(1, Math.round(hs.w / hs.d));
-    for (let k = 0; k < n; k++) {
-      const lx = n === 1 ? 0 : -hs.w / 2 + (hs.w / n) * (k + 0.5);
-      obstacles.push({ x: hs.x + c * lx, z: hs.z - sn * lx, r: hs.d / 2 + 0.8, kind: 'building' });
-    }
+    // walls collide as boxes (VillageSolids), not as circles in the obstacle hash
     if (hs.kind === 'church') {
       church(b, box, H, hs, st);
+      const tw = st.top === 'campanile' ? 6 : 5;
+      const th = st.top === 'campanile' ? 46 : 28;
+      solids.add({ x: hs.x - c * (hs.d * 0.2), z: hs.z + sn * (hs.d * 0.2), c, s: sn, hw: hs.w / 2 + hs.d * 0.2 + 0.4, hd: hs.d / 2 + 0.5, y0, top: y0 + 10 + hs.d * 0.6, door: false, color: hs.color });
+      const tx = hs.w / 2 + tw / 2 - 0.5;
+      solids.add({ x: hs.x + c * tx, z: hs.z - sn * tx, c, s: sn, hw: tw / 2 + 0.3, hd: tw / 2 + 0.3, y0, top: y0 + th + 12, door: false, color: hs.color });
       continue;
+    }
+    {
+      const balc = st.style !== 'italian' || hs.floors > 1;
+      const over = st.style === 'tyrol' ? 2 : 1.3;
+      const rise = (hs.d / 2 + over) * st.pitch * 2;
+      const wallTop = y0 + FLOOR + 0.4 + (hs.floors - 1) * FLOOR;
+      solids.add({ x: hs.x, z: hs.z, c, s: sn, hw: hs.w / 2 + 0.3, hd: hs.d / 2 + (balc ? 1.4 : 0.3), y0, top: wallTop + rise * 0.8, door: true, color: hs.color });
     }
     const { w, d, floors } = hs;
     const sink = 2.5;
@@ -288,12 +391,13 @@ export function buildVillage(world: WorldData, obstacles: Obstacle[]): VillageBu
     if (!geo) continue;
     geo.computeBoundingSphere();
     const mesh = new THREE.Mesh(geo, mats[part]);
-    mesh.castShadow = part !== 'win';
+    // only the big masses cast shadows (cheaper, and steadier frame times)
+    mesh.castShadow = part === 'wall' || part === 'stone' || part === 'roof';
     mesh.receiveShadow = true;
     group.add(mesh);
   }
   box.dispose();
-  return { group, windows };
+  return { group, windows, solids };
 }
 
 function church(b: Batch, box: THREE.BoxGeometry, H: THREE.Matrix4, hs: House, st: StyleDef) {

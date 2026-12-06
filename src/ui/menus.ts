@@ -30,6 +30,11 @@ export interface MenuApi {
   setGear: (g: 'ski' | 'board') => void;
   dailySpec: () => DailySpec;
   click: () => void;
+  /** change the weather you see right now (and for the next runs) */
+  liveWeather: (w: 'bluebird' | 'snow' | 'fog') => void;
+  /** the skiing camera */
+  getCam: () => string;
+  setCam: (c: string) => void;
 }
 
 export interface DayStats {
@@ -319,8 +324,21 @@ export class Menus {
     this.show(el, opts.resume);
   }
 
+  /** settings on top of whatever is showing (title, lobby, pause...); Back returns to it */
+  overlaySettings(onDone: () => void) {
+    if (this.current?.querySelector('.settings')) return;
+    const prevEl = this.current, prevBack = this.back;
+    if (prevEl) prevEl.remove();
+    this.current = null;
+    this.settings(() => {
+      this.close();
+      if (prevEl) this.show(prevEl, prevBack);
+      onDone();
+    }, 'view');
+  }
+
   // ---------------- settings ----------------
-  settings(back: () => void, tab = 'graphics') {
+  settings(back: () => void, tab = 'view') {
     const a = this.api;
     const s = a.settings;
     const apply = () => {
@@ -338,7 +356,25 @@ export class Menus {
     const row = (label: string, ctrl: HTMLElement) => h('div', { class: 'set-row' }, h('span', null, label), ctrl);
     const onOff = (v: boolean, set: (v: boolean) => void) => seg<boolean>([[true, t('settings.on')], [false, t('settings.off')]], v, set);
     let body: HTMLElement;
-    if (tab === 'graphics') {
+    if (tab === 'view') {
+      const cw = s.weather === 'random' ? '' : s.weather;
+      body = h('div', null,
+        row(t('settings.mouseLook'), onOff(s.mouseLook, (v) => { s.mouseLook = v; })),
+        row(`${t('settings.mouseSens')} (${s.mouseSens.toFixed(1)})`, slider(s.mouseSens, 0.3, 3, 0.1, (v) => { s.mouseSens = v; }) as HTMLElement),
+        row(t('settings.invertY'), onOff(s.invertY, (v) => { s.invertY = v; })),
+        row(t('settings.recenter'), onOff(s.camRecenter, (v) => { s.camRecenter = v; })),
+        row(t('settings.camera'), seg<string>(
+          [['chase', t('cam.chase')], ['close', t('cam.close')], ['helmet', t('cam.helmet')], ['tv', t('cam.tv')]],
+          a.getCam(), (v) => a.setCam(v))),
+        row(t('settings.timeOfDay'), seg<number>(
+          [[-1, t('settings.time.auto')], [450, '07:30'], [600, '10:00'], [750, '12:30'], [900, '15:00'], [1050, '17:30']],
+          s.timeOfDay, (v) => { s.timeOfDay = v; })),
+        row(t('settings.weatherNow'), seg<string>(
+          [['bluebird', t('weather.bluebird')], ['snow', t('weather.snow')], ['fog', t('weather.fog')]],
+          cw, (v) => { s.weather = v as Settings['weather']; a.liveWeather(v as 'bluebird' | 'snow' | 'fog'); })),
+        h('p', { class: 'sub', style: { marginTop: '10px' } }, t('settings.mouseHint')),
+      );
+    } else if (tab === 'graphics') {
       const q: Quality | 'auto' = s.qualityAuto ? 'auto' : s.quality;
       body = h('div', null,
         row(t('settings.quality'), seg<Quality | 'auto'>(
@@ -401,8 +437,8 @@ export class Menus {
       body = h('div', null,
         row(t('settings.language'), seg<Lang>([['en', 'English'], ['pl', 'Polski'], ['it', 'Italiano']], s.lang, (v) => { s.lang = v; setLang(v); })));
     }
-    const tabs = ['graphics', 'audio', 'gameplay', 'controls', 'language'];
-    const tabKey: Record<string, string> = { graphics: 'settings.graphics', audio: 'settings.audio', gameplay: 'settings.gameplay', controls: 'settings.controls', language: 'settings.language' };
+    const tabs = ['view', 'graphics', 'audio', 'gameplay', 'controls', 'language'];
+    const tabKey: Record<string, string> = { view: 'settings.view', graphics: 'settings.graphics', audio: 'settings.audio', gameplay: 'settings.gameplay', controls: 'settings.controls', language: 'settings.language' };
     const el = h('div', { class: 'screen dim' },
       h('div', { class: 'panel glass settings' },
         h('h2', null, t('settings.title')),

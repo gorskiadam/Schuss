@@ -9,7 +9,7 @@ interface Item {
   actions: Action[];
   label: string;
   /** special non-key input */
-  special?: 'drag' | 'stick' | 'photoMove' | 'tricks' | 'flips' | 'emotes' | 'super' | 'drift';
+  special?: 'drag' | 'stick' | 'photoMove' | 'tricks' | 'flips' | 'emotes' | 'super' | 'mega' | 'drift';
   dim?: () => boolean;
 }
 
@@ -40,6 +40,7 @@ export class ShortcutBoard {
         { actions: [], label: 'key.flips', special: 'flips' },
         { actions: [], label: 'key.tricks', special: 'tricks' },
         { actions: [], label: 'key.drift', special: 'drift' },
+        { actions: [], label: 'key.mega', special: 'mega' },
         { actions: [], label: 'key.super', special: 'super' },
         { actions: [], label: 'key.emotes', special: 'emotes', dim: () => !this.canEmote() },
         { actions: ['respawn'], label: 'key.respawn' },
@@ -56,6 +57,7 @@ export class ShortcutBoard {
         { actions: ['liftSpeed'], label: 'key.liftSpeed' },
         { actions: ['skip'], label: 'key.skip' },
         { actions: ['getOff'], label: 'key.getOff', dim: () => !this.canGetOff() },
+        { actions: ['back'], label: 'key.jumpOff' },
         { actions: ['camera'], label: 'key.camera' },
         { actions: [], label: 'key.look', special: 'drag' },
         { actions: ['map'], label: 'key.map' },
@@ -110,11 +112,12 @@ export class ShortcutBoard {
     const pad = this.input.lastDevice === 'pad';
     if (item.special === 'drag') return [h('span', { class: 'kc' }, pad ? 'RS' : '🖱 drag')];
     if (item.special === 'flips') {
-      if (pad) return [h('span', { class: 'kc pad' }, 'RS ↓↑'), h('span', { class: 'kc pad' }, 'RS ↑↓')];
-      return [h('span', { class: 'kc' }, '↓ ↑'), h('span', { class: 'kc' }, '↑ ↓')];
+      if (pad) return [h('span', { class: 'kc pad' }, 'RS ↓'), h('span', { class: 'kc pad' }, 'RS ↑')];
+      return [h('span', { class: 'kc' }, '↓'), h('span', { class: 'kc' }, '↑')];
     }
     if (item.special === 'emotes') return [h('span', { class: 'kc' }, '1–8')];
     if (item.special === 'super') return [h('span', { class: 'kc' }, 'Space ×3')];
+    if (item.special === 'mega') return [h('span', { class: 'kc' }, 'Space ×2')];
     if (item.special === 'drift') return [h('span', { class: 'kc' }, '←'), h('span', { class: 'kc' }, '→')];
     if (item.special === 'tricks') {
       if (pad) return [h('span', { class: 'kc pad' }, 'LS'), h('span', { class: 'kc pad X' }, 'X'), h('span', { class: 'kc pad B' }, 'B'), h('span', { class: 'kc pad' }, 'RT')];

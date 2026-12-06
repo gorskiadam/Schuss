@@ -107,6 +107,8 @@ export class Input {
   padLookY = 0;
   dragX = 0;
   dragY = 0;
+  mouseX = 0;
+  mouseY = 0;
   wheel = 0;
   private dragging = false;
   pointerLocked = false;
@@ -144,6 +146,11 @@ export class Input {
       if (this.dragging || this.pointerLocked) {
         this.dragX += e.movementX;
         this.dragY += e.movementY;
+      }
+      // plain mouse movement over the game (mouse look)
+      if (e.pointerType === 'mouse') {
+        this.mouseX += e.movementX;
+        this.mouseY += e.movementY;
       }
     });
     canvas.addEventListener('wheel', (e) => {
@@ -330,6 +337,8 @@ export class Input {
     this.releasedQ.clear();
     this.dragX = 0;
     this.dragY = 0;
+    this.mouseX = 0;
+    this.mouseY = 0;
     this.wheel = 0;
   }
 

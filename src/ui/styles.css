@@ -301,7 +301,7 @@ input[type='text'] { background: rgba(255, 255, 255, 0.06); border: 1px solid va
   .hud-speed .v { font-size: 64px; }
   #board { width: 250px; font-size: 12px; }
   .summary-grid { grid-template-columns: 1fr 1fr; }
-  #title .hero { padding: 4vh 6vw; }
+  #title .hero { padding: 64px 6vw 4vh; }
   #title .foot { padding: 14px 6vw 18px; }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -490,3 +490,22 @@ input[type='text'] { background: rgba(255, 255, 255, 0.06); border: 1px solid va
 .mp-results-float .mp-results h2, .mp-results-float .mp-results h1 { font-size: 22px; margin: 2px 0 8px; }
 .mp-results-float table th:nth-child(n+5), .mp-results-float table td:nth-child(n+5) { display: none; }
 .mp-results-float table { width: 100%; }
+
+/* ---------- Enter action button (Ride up, Get out of the tree, Go inside...) ---------- */
+.act-offers { position: absolute; left: 50%; bottom: 150px; transform: translateX(-50%); display: flex; gap: 12px; z-index: 4; }
+.act-offers.hidden { display: none; }
+.act-offer { position: relative; display: flex; align-items: center; gap: 10px; padding: 12px 20px; border-radius: 999px; font-size: 17px; font-weight: 800; color: #fff; border: 1px solid rgba(255,255,255,0.35); cursor: pointer; z-index: 4; animation: rise 0.2s ease; }
+.act-offer .kc { background: var(--accent); border-color: #fff; }
+.act-offer:hover { background: rgba(255,255,255,0.22); }
+
+/* top-left: settings gear + mouse look toggle (everywhere: title, lobby, in game) */
+.corner-btns { position: absolute; left: 14px; top: 14px; display: flex; gap: 8px; pointer-events: auto; z-index: 12; }
+.corner-btn { width: 38px; height: 38px; border-radius: 12px; display: grid; place-items: center; color: #fff; cursor: pointer; border: 1px solid rgba(255, 255, 255, 0.22); padding: 0; opacity: 0.8; transition: opacity 0.15s, background 0.15s; }
+.corner-btn:hover { opacity: 1; }
+.corner-btn svg { width: 20px; height: 20px; }
+.corner-btn.on { background: rgba(230, 59, 46, 0.55); border-color: rgba(255, 255, 255, 0.5); opacity: 1; }
+.hud-run { top: 62px !important; }
+#debug { top: 120px; }
+/* keep the title text clear of the corner buttons */
+#title .hero { padding-top: max(5vh, 64px); }
+#board { max-height: calc(100% - 90px); overflow-y: auto; }

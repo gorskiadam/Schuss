@@ -148,6 +148,9 @@ export type MpEvent =
   | { e: 'caught'; by: string }
   /** "find me": a trail on the snow leads the others (teammates in team modes) to this player */
   | { e: 'ping' }
+  /** a snowy owl snatched me to this chair: my teammates get flown to the same chair */
+  | { e: 'owl'; lift: number; chair: number; seat: number }
+  | { e: 'owlhit'; who: string }
   /** Team Wolf Tag (host): `by` tagged `who`, so `who`'s team are the wolves now */
   | { e: 'swap'; team: 0 | 1; by: string; who: string };
 

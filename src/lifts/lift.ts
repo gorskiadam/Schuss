@@ -5,6 +5,7 @@ import type { Heightfield } from '../world/heightfield';
 import { speedAt, type SpeedProfile } from './liftMath';
 import { mulberry32 } from '../core/noise';
 import type { Obstacle } from '../world/trees';
+import { mergeGeometries as mergeAttr } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 
 const HANGER = 2.45; // grip -> seat
 const STATION_CABLE = 0.5 + HANGER; // cable height above the station floor
@@ -36,11 +37,17 @@ export class Lift {
   readonly top: THREE.Vector3;
   private chairs: THREE.InstancedMesh;
   private riders: THREE.InstancedMesh;
+  /** the riders' helmets, faces, pants, boots and skis (not tinted per rider) */
+  private riderGear: THREE.InstancedMesh;
+  private cushion = 0x1f3c78;
   private occupied: boolean[] = [];
   private riderSlot: number[] = [];
   playerChair = -1;
   private wheels: THREE.Mesh[] = [];
   readonly loadZone: { x: number; z: number; r: number };
+  /** the blue boards: stand on one and a chair takes you (up at the bottom, down at the top) */
+  readonly upBoard: { x: number; z: number };
+  readonly downBoard: { x: number; z: number; s: number };
   readonly seatSpacing: number;
   /** towers and station buildings you can crash into */
   readonly obstacles: Obstacle[] = [];
@@ -196,7 +203,8 @@ export class Lift {
     // ----- visuals
     const metal = new THREE.MeshStandardMaterial({ color: 0x6f7880, roughness: 0.45, metalness: 0.7 });
     const paint = new THREE.MeshStandardMaterial({ color: detach ? 0x2c3238 : 0x2f6b4f, roughness: 0.5, metalness: 0.3 });
-    const seatMat = new THREE.MeshStandardMaterial({ color: detach ? 0x1c2a44 : 0x7b2b25, roughness: 0.6 });
+    const seatMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.5, metalness: 0.25 });
+    this.cushion = detach ? 0x1f3c78 : 0x9a2f27;
 
     // towers
     for (let i = 1; i < sup.length - 1; i++) {
@@ -323,6 +331,18 @@ export class Lift {
     zone.position.set(0, 0, 0);
     zg.rotation.y = Math.atan2(this.u.x, this.u.y);
     this.group.add(zg);
+    this.upBoard = { x: lp.x, z: lp.z };
+    // and one at the top, under the down-going chairs (ride back down)
+    const ds = upArc + wheelLen + (detach ? 12 : 5);
+    const dp = this.pointAt(ds);
+    this.downBoard = { x: dp.x, z: dp.z, s: ds };
+    const dz = new THREE.Mesh(new THREE.PlaneGeometry(this.chairWidth + 0.6, 2.2), zoneMat);
+    dz.rotation.set(-Math.PI / 2, 0, 0);
+    const dg = new THREE.Group();
+    dg.add(dz);
+    dg.position.set(dp.x, hf.height(dp.x, dp.z) + 0.06, dp.z);
+    dg.rotation.y = Math.atan2(this.u.x, this.u.y);
+    this.group.add(dg);
     // maze posts
     const postGeo = new THREE.CylinderGeometry(0.05, 0.05, 1.1, 5);
     const postMat = new THREE.MeshStandardMaterial({ color: 0x2a6ff0 });
@@ -344,11 +364,15 @@ export class Lift {
     this.group.add(this.chairs);
     // AI riders
     const rnd = mulberry32(def.id === 'lift1' ? 11 : 22);
-    const riderGeo = riderGeometry();
-    this.riders = new THREE.InstancedMesh(riderGeo, new THREE.MeshStandardMaterial({ roughness: 0.6 }), this.chairCount * 2);
+    const [jacketGeo, gearGeo] = riderGeometry();
+    this.riders = new THREE.InstancedMesh(jacketGeo, new THREE.MeshStandardMaterial({ roughness: 0.55 }), this.chairCount * 2);
     this.riders.frustumCulled = false;
     this.riders.castShadow = true;
-    const palette = [0xe63b2e, 0x2a6ff0, 0xf2c94c, 0x27ae60, 0x8e44ad, 0x15191b, 0xff8a3d, 0xeeeeee];
+    this.riderGear = new THREE.InstancedMesh(gearGeo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.5, metalness: 0.1 }), this.chairCount * 2);
+    this.riderGear.frustumCulled = false;
+    this.riderGear.castShadow = true;
+    this.group.add(this.riderGear);
+    const palette = [0xe63b2e, 0x2a6ff0, 0xf2c94c, 0x27ae60, 0x8e44ad, 0x15191b, 0xff8a3d, 0xeeeeee, 0x1aa6a0, 0xd94f8c];
     for (let i = 0; i < this.chairCount * 2; i++) {
       this.riders.setColorAt(i, new THREE.Color(palette[Math.floor(rnd() * palette.length)]));
     }
@@ -360,26 +384,56 @@ export class Lift {
     this.update(0);
   }
 
+  /** a modern chair: tubular hanger, padded seats and backrests, armrests, a safety bar with footrest */
   private chairGeometry(seats: number): THREE.BufferGeometry {
     const w = this.seatSpacing * seats + 0.2;
+    const frame = 0x5d666e;
+    const dark = 0x23272c;
+    const pad = this.cushion;
     const parts: THREE.BufferGeometry[] = [];
-    const add = (g: THREE.BufferGeometry, x: number, y: number, z: number, rx = 0) => {
-      g.rotateX(rx);
-      g.translate(x, y, z);
-      parts.push(g);
+    const add = (g: THREE.BufferGeometry, color: number, m: THREE.Matrix4) => parts.push(colored(g, color, m));
+    const tube = (a: THREE.Vector3, b: THREE.Vector3, r: number, color = frame) => {
+      const d = b.clone().sub(a);
+      const g = new THREE.CylinderGeometry(r, r, d.length(), 10, 1);
+      const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), d.clone().normalize());
+      add(g, color, new THREE.Matrix4().compose(a.clone().add(b).multiplyScalar(0.5), q, new THREE.Vector3(1, 1, 1)));
     };
-    add(new THREE.BoxGeometry(0.08, HANGER - 0.3, 0.08), 0, -(HANGER - 0.3) / 2, -0.15);
-    add(new THREE.BoxGeometry(w * 0.6, 0.08, 0.08), 0, -HANGER + 0.75, -0.25);
-    add(new THREE.BoxGeometry(w, 0.1, 0.55), 0, -HANGER, 0.1);
-    add(new THREE.BoxGeometry(w, 0.65, 0.07), 0, -HANGER + 0.38, -0.2, -0.2);
-    add(new THREE.BoxGeometry(0.06, 0.06, 0.6), -w / 2, -HANGER + 0.25, 0.1);
-    add(new THREE.BoxGeometry(0.06, 0.06, 0.6), w / 2, -HANGER + 0.25, 0.1);
-    // safety bar + footrest
-    add(new THREE.BoxGeometry(w, 0.04, 0.04), 0, -HANGER + 0.55, 0.45);
-    add(new THREE.BoxGeometry(w * 0.9, 0.04, 0.3), 0, -HANGER - 0.42, 0.55);
-    // grip
-    add(new THREE.BoxGeometry(0.2, 0.18, 0.35), 0, 0, -0.15);
-    return mergeGeometries(parts);
+    const V = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z);
+    const Y = -HANGER;
+    // the grip on the cable and the hanger: straight down, bending back behind the backrest
+    add(new THREE.BoxGeometry(0.16, 0.2, 0.42), dark, M4(0, 0, -0.15));
+    add(new THREE.CylinderGeometry(0.06, 0.06, 0.22, 12), frame, M4(0, -0.02, -0.15, Math.PI / 2));
+    tube(V(0, -0.1, -0.15), V(0, Y + 1.15, -0.28), 0.045);
+    tube(V(0, Y + 1.15, -0.28), V(0, Y + 0.95, -0.42), 0.045);
+    // the frame across the back and down each side to the seat
+    tube(V(-w / 2 + 0.05, Y + 0.95, -0.42), V(w / 2 - 0.05, Y + 0.95, -0.42), 0.04);
+    for (const sx of [-1, 1]) {
+      tube(V((sx * w) / 2 - sx * 0.05, Y + 0.95, -0.42), V((sx * w) / 2, Y + 0.05, -0.18), 0.035);
+      tube(V((sx * w) / 2, Y + 0.05, -0.18), V((sx * w) / 2, Y + 0.05, 0.36), 0.03);
+      // armrest
+      tube(V((sx * w) / 2, Y + 0.32, -0.12), V((sx * w) / 2, Y + 0.32, 0.32), 0.028, dark);
+      tube(V((sx * w) / 2, Y + 0.32, 0.32), V((sx * w) / 2, Y + 0.05, 0.36), 0.026);
+    }
+    // seat pan and padded cushions, one per person, with a seam between
+    add(new THREE.BoxGeometry(w, 0.05, 0.52), frame, M4(0, Y - 0.02, 0.1));
+    const sw = this.seatSpacing;
+    for (let k = 0; k < seats; k++) {
+      const x = (k - (seats - 1) / 2) * sw;
+      const cushion = new THREE.CapsuleGeometry(0.06, sw - 0.16, 4, 10);
+      add(cushion, pad, M4(x, Y + 0.05, 0.13, 0, 0, Math.PI / 2, 1, 1, 3.6));
+      // backrest: a padded panel, slightly reclined
+      const back = new THREE.CapsuleGeometry(0.05, sw - 0.14, 4, 10);
+      add(back, pad, M4(x, Y + 0.42, -0.24, -0.22, 0, Math.PI / 2, 1, 1, 0.55).multiply(new THREE.Matrix4().makeScale(1, 1, 1)));
+      add(new THREE.BoxGeometry(sw - 0.06, 0.52, 0.04), pad, M4(x, Y + 0.42, -0.27, -0.22));
+    }
+    // the safety bar: hinged up above the backrest, down in front of the riders, with a footrest
+    tube(V(-w / 2, Y + 0.95, -0.42), V(-w / 2, Y + 0.62, 0.5), 0.025);
+    tube(V(w / 2, Y + 0.95, -0.42), V(w / 2, Y + 0.62, 0.5), 0.025);
+    tube(V(-w / 2, Y + 0.62, 0.5), V(w / 2, Y + 0.62, 0.5), 0.025);
+    tube(V(-w * 0.3, Y + 0.62, 0.5), V(-w * 0.3, Y - 0.42, 0.62), 0.02);
+    tube(V(w * 0.3, Y + 0.62, 0.5), V(w * 0.3, Y - 0.42, 0.62), 0.02);
+    add(new THREE.BoxGeometry(w * 0.85, 0.03, 0.22), dark, M4(0, Y - 0.43, 0.66));
+    return mergeAttr(parts.map((g) => (g.index ? g.toNonIndexed() : g)), false)!;
   }
 
   /** point on the loop at distance s */
@@ -533,14 +587,17 @@ export class Lift {
             const seat = (this.riderSlot[i] + k * 2) % this.def.seats;
             this.seatTransform(i, seat, this.tmpP, this.tmpQ);
             this.tmpM.compose(this.tmpP, this.tmpQ, this.tmpS);
+            this.riderGear.setMatrixAt(r, this.tmpM);
             this.riders.setMatrixAt(r++, this.tmpM);
           }
         }
       }
     }
     this.riders.count = r;
+    this.riderGear.count = r;
     this.chairs.instanceMatrix.needsUpdate = true;
     this.riders.instanceMatrix.needsUpdate = true;
+    this.riderGear.instanceMatrix.needsUpdate = true;
     const wheelSpeed = speedAt(this.profile, 0) / (this.def.gauge / 2);
     for (const w of this.wheels) w.rotation.y += dtLift * Math.min(wheelSpeed, this.def.lineSpeed / (this.def.gauge / 2));
   }
@@ -551,19 +608,55 @@ export class Lift {
   }
 }
 
-function riderGeometry(): THREE.BufferGeometry {
-  const parts: THREE.BufferGeometry[] = [];
-  const add = (g: THREE.BufferGeometry, x: number, y: number, z: number, rx = 0) => {
-    g.rotateX(rx);
-    g.translate(x, y, z);
-    parts.push(g);
-  };
-  add(new THREE.BoxGeometry(0.34, 0.55, 0.24), 0, 0.33, -0.02);
-  add(new THREE.SphereGeometry(0.13, 8, 6), 0, 0.72, 0);
-  add(new THREE.BoxGeometry(0.3, 0.16, 0.45), 0, 0.05, 0.2);
-  add(new THREE.BoxGeometry(0.28, 0.45, 0.14), 0, -0.18, 0.42);
-  add(new THREE.BoxGeometry(0.3, 0.03, 1.5), 0, -0.42, 0.55);
-  return mergeGeometries(parts);
+/** vertex-coloured copy of a geometry under a transform */
+function colored(g: THREE.BufferGeometry, color: number, m: THREE.Matrix4): THREE.BufferGeometry {
+  const geo = (g.index ? g.toNonIndexed() : g.clone()).applyMatrix4(m);
+  geo.deleteAttribute('uv');
+  const c = new THREE.Color(color);
+  const n = geo.attributes.position.count;
+  const col = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) col.set([c.r, c.g, c.b], i * 3);
+  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  return geo;
+}
+
+const M4 = (x: number, y: number, z: number, rx = 0, ry = 0, rz = 0, sx = 1, sy = 1, sz = 1) =>
+  new THREE.Matrix4().compose(new THREE.Vector3(x, y, z), new THREE.Quaternion().setFromEuler(new THREE.Euler(rx, ry, rz)), new THREE.Vector3(sx, sy, sz));
+
+/** a skier sitting on a chair (origin at the seat): [jacket (tinted per rider), everything else] */
+function riderGeometry(): [THREE.BufferGeometry, THREE.BufferGeometry] {
+  const jacket: THREE.BufferGeometry[] = [];
+  const gear: THREE.BufferGeometry[] = [];
+  const J = (g: THREE.BufferGeometry, m: THREE.Matrix4) => jacket.push(colored(g, 0xffffff, m));
+  const G = (g: THREE.BufferGeometry, c: number, m: THREE.Matrix4) => gear.push(colored(g, c, m));
+  const pants = 0x22262d, boot = 0x2b2f35, skin = 0xd6a184, glove = 0x1b1d21;
+  // puffy jacket torso, leaning back into the backrest, with a collar and quilted bands
+  J(new THREE.CapsuleGeometry(0.15, 0.3, 6, 14), M4(0, 0.36, -0.08, -0.15, 0, 0, 1.12, 1, 0.82));
+  for (const y of [0.24, 0.34, 0.44]) J(new THREE.TorusGeometry(0.162, 0.012, 6, 20), M4(0, y, -0.08 + (y - 0.36) * 0.15, Math.PI / 2 - 0.15, 0, 0, 1.08, 0.8, 1));
+  J(new THREE.CylinderGeometry(0.07, 0.085, 0.09, 12), M4(0, 0.6, -0.11, -0.15));
+  // arms resting on the lap
+  for (const sx of [-1, 1]) {
+    J(new THREE.CapsuleGeometry(0.058, 0.2, 4, 10), M4(sx * 0.2, 0.42, -0.04, 0.5, 0, -sx * 0.12));
+    J(new THREE.CapsuleGeometry(0.05, 0.2, 4, 10), M4(sx * 0.17, 0.28, 0.12, 1.3, 0, 0));
+    G(new THREE.SphereGeometry(0.05, 10, 8), glove, M4(sx * 0.15, 0.25, 0.26, 0, 0, 0, 1, 0.8, 1.2));
+  }
+  // hips and legs: thighs on the seat, shins hanging, boots
+  G(new THREE.SphereGeometry(1, 14, 10), pants, M4(0, 0.1, -0.02, 0, 0, 0, 0.17, 0.11, 0.16));
+  for (const sx of [-1, 1]) {
+    G(new THREE.CapsuleGeometry(0.07, 0.34, 4, 10), pants, M4(sx * 0.1, 0.1, 0.18, Math.PI / 2 - 0.05));
+    G(new THREE.CapsuleGeometry(0.058, 0.3, 4, 10), pants, M4(sx * 0.1, -0.12, 0.42, 0.25));
+    G(new THREE.BoxGeometry(0.11, 0.16, 0.3), boot, M4(sx * 0.1, -0.35, 0.5, 0.2));
+    // skis hanging off the boots, tips up a little
+    G(new THREE.BoxGeometry(0.085, 0.025, 1.65), sx < 0 ? 0x1d2b4c : 0x1d2b4c, M4(sx * 0.1, -0.44, 0.58, -0.2));
+    G(new THREE.BoxGeometry(0.075, 0.03, 0.12), 0xe6e8ea, M4(sx * 0.1, -0.29, 1.36, -0.75));
+  }
+  // head: face, helmet, goggles pushed down
+  G(new THREE.SphereGeometry(0.1, 14, 12), skin, M4(0, 0.74, -0.08, 0, 0, 0, 0.9, 1.05, 0.95));
+  G(new THREE.SphereGeometry(0.125, 16, 10, 0, Math.PI * 2, 0, Math.PI * 0.56), 0xf1f2f2, M4(0, 0.77, -0.09, -0.1, 0, 0, 1, 1, 1.1));
+  G(new THREE.CylinderGeometry(0.118, 0.118, 0.06, 18, 1, true, -1.05, 2.1), 0x15171a, M4(0, 0.76, -0.07));
+  G(new THREE.CylinderGeometry(0.121, 0.121, 0.045, 18, 1, true, -0.9, 1.8), 0xff8a2a, M4(0, 0.76, -0.065));
+  G(new THREE.CylinderGeometry(0.085, 0.075, 0.1, 14), 0x24272c, M4(0, 0.65, -0.08));
+  return [mergeAttr(jacket, false)!, mergeAttr(gear, false)!];
 }
 
 export function mergeGeometries(parts: THREE.BufferGeometry[]): THREE.BufferGeometry {

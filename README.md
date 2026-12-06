@@ -59,7 +59,7 @@ Every resort also has a Snow Park and the two-chairlift loop. Layouts are styliz
 - **Daily Challenge**: same weather, time of day, run and start gate for everyone on a given date (date-seeded). There's a local best-times board (this device only).
 - **Ski School**: runs on your first Free Ride. Five short lessons (carve, tuck, jump, brake, skate) on the practice slope, then the lift. Skippable, and replayable from the title screen.
 - **Snow Park**: a line of kickers with a speed check. Spin, flip and grab, land clean, and stack up points (best score saved per resort).
-- **Free riding everywhere**: in any mode you can mega-jump the safety nets and ski the forest (trees, rocks, lift towers and buildings are solid). Watch for the white fox (friendly) and the white wolf: sometimes it just says hello, usually it chases you. The only escape is back onto the piste, which on the Olimpia means jumping the net again.
+- **Free riding everywhere**: in any mode you can mega-jump the safety nets and ski the forest (trees, rocks, lift towers and buildings are solid). Watch for the white fox (friendly) and the white wolf: it shadows you through the trees (sometimes it says hello), and it only hunts you if you dare it with **`E` `E` `E`**. The only escape is back onto the piste, which on the Olimpia means jumping the net again.
 - **Jump judge**: every real jump gets 1–3 stars for air, height, tricks and landing; a wipeout gets a single red star.
 - **Skier**: choose Slim racer, Classic or Big puffy coat, and **⛷ Ski or 🏂 Snowboard**, on the title screen (and in the online lobby).
 - **Photo Mode**: free camera, depth of field, time-of-day and weather controls, PNG export.
@@ -94,6 +94,12 @@ Testing locally without the internet: open `http://localhost:5173/?net=local` in
 
 ## Controls
 
+**Top-left corner** (everywhere: title, lobby, in a run): the **gear** opens Settings (a single-player run pauses meanwhile) and the **mouse** button turns mouse look on and off.
+
+**Mouse look** (on by default, like most games): move the mouse right to look right, up to see the sky, down to see the snow; the arrow keys still do what they always did. Click the slope to lock the mouse pointer, `Esc` frees it. The camera drifts back behind you a moment after you stop moving the mouse (can be turned off).
+
+**Settings → View & world**: mouse look, sensitivity, invert up/down, camera re-centre, camera (chase / close / helmet / TV), **time of day** (follow the clock, or fix it at 07:30–17:30) and **weather now** (bluebird / snow / fog, changes the sky right away).
+
 A frosted-glass **Shortcut Board** in the bottom-left always lists the keys for the current context. Keycaps light up when pressed. `H` collapses it to a `? Keys` chip. All gameplay keys can be rebound in **Settings → Controls**.
 
 ### Skiing
@@ -105,8 +111,10 @@ A frosted-glass **Shortcut Board** in the bottom-left always lists the keys for 
 | `S` / `↓` | Brake: snowplow when slow, hockey stop at speed. In the air: lean back |
 | `Shift` (hold) | Tuck: less drag, higher speed, wider turns, less grip |
 | `Space` | Tap to hop. Hold for about 2 s (watch the JUMP bar) for a mega jump that clears the safety nets into the forest |
-| `↓` then `↑` (in the air) | **Backflip**. `↑` then `↓` = front flip. Works on any jump; a balance bar appears, keep the dot in the green with `↑` (lean forward) / `↓` (lean back) or you wipe out on landing. Bigger jumps give more time. `A`/`D` add a 180 or 360 on top, no balancing needed for that. Gamepad: flick the right stick down-up / up-down |
-| `Space` ×3 (fast) | **Super jump**: a huge, fast launch (online the host sets how many per round) |
+| `↓` then `↑` (in the air) | **Backflip**. `↑` then `↓` = front flip. Works on any jump, one tap is enough: the flip comes round on its own and lands clean (no balancing). On a small jump you get a little extra pop so it finishes. `A`/`D` add a 180 or 360 on top. Gamepad: flick the right stick down-up / up-down |
+| `Space` ×2 (fast) | **Big jump**: the same pop as holding `Space` for 2 s, straight away |
+| `Space` ×3 (fast) | **Super jump**: a huge, fast launch, faster than tapping `E`. Land it straight on even snow and you ride away; a crooked landing still wipes you out (online the host sets how many per round) |
+| `Enter` | Whatever the on-screen button offers: **Ride up** / **Ride down** next to a lift line, **Grab the chair** in the air, **Get out of the tree** when you're stuck (`G` when the owl button is first), **Play with the owl** next to a tree (also `O`), **Go inside** next to a village house, **Let go** of an owl |
 | `←` / `→` (in the air) | Drift sideways in flight, round the trees (any jump, flips and super jumps too) |
 | In the air | `A`/`D` spin, `W`/`S` front/back flip, `Shift` grab. Always on in the Snow Park, and on any charged mega jump |
 | `E` (tap) | Speed burst: each tap gives a quick push (about +20 km/h). Tap as often as you like, taps stack. Works in every mode, up to 180 km/h |
@@ -116,12 +124,31 @@ A frosted-glass **Shortcut Board** in the bottom-left always lists the keys for 
 | `C` | Cycle cameras: chase, close chase, helmet cam, TV trackside |
 | `M` | Trail map |
 | `V` | Photo mode |
-| `Esc` / `P` | Pause |
+| `Esc` / `P` | Pause (`Esc` also drops you from an owl's talons) |
 | `N` | Music on / off |
 | `F3` | Debug overlay (fps, speed, slope, edge angle, surface, grip) |
 | `1` … `8` | Emotes in an online race |
-| `M` (online) | Ping: a trail on the snow leads your team to you |
+| `M` (online) | Ping: a trail on the snow leads your teammates to you, and you see a trail to each of them too (team modes: never to the other team). The minimap shows the people you play with as big lettered dots, bots as small faded ones |
 | `H` | Hide / show the Shortcut Board |
+
+### Inside a house
+
+Stop next to any house or hotel in the village and press `Enter` (**Go inside**). You walk around a warm Stube kitchen in first person: `W`/`S` walk, `A`/`D` turn, `Q`/`E` step aside. At the stove press `Enter` to **make tea**, at the machine to **make coffee**, then `Enter` again to drink it. `Enter` by the door takes you back outside.
+
+### Owls
+
+A brown owl sits on top of almost every tree: it breathes, shuffles and snaps its head round to watch you go by. Ski up to a tree (or crash into one) and press **Play with the owl** (`Enter` or `O`; the button stays a few seconds after you pass the tree). When you're stuck, **Get out of the tree** is the second button (`G`). Then choose:
+
+- **Fly me to the lift** (`1`): it picks you up and drops you into a chair on the nearest lift (online, your teammates get flown to the same chair). When no lift is open to you (in the middle of a race), it's **Pick me up and fly me somewhere** instead: it carries you a couple of hundred metres down the mountain.
+- **Fly around me** (`2`): it grows big and circles round you a couple of times, smiling, then flies off home.
+
+When an owl carries you, you hang under it holding its talons, legs kicking and skis dangling; it flies higher where the mountain gets steeper so you never drag through the snow. When you fly it yourself (`W W W`) it goes wild: puffed up, wide-eyed, wings snapping through frame-by-frame beats.
+
+When you fly (a big jump), the owls on the nearest trees take off and fly with you, and 30% of the time one swoops right over your head and smiles. **Really high up** (a super jump off a hill, or jumping off a high chair) there's a 10% chance an owl catches you and sets you down a bit further on. Try to land on a **roof** and an owl grabs you and throws you off it. `Esc` makes any owl let go of you where you are (high up, that's a wipeout).
+
+### The eagle
+
+In 3% of games a golden eagle dives out of the sky, grabs you, climbs high and drops you. You will wipe out.
 
 ### On the lift
 
@@ -131,8 +158,11 @@ A frosted-glass **Shortcut Board** in the bottom-left always lists the keys for 
 | `Tab` | Skip the lift (the day clock advances by the remaining ride time) |
 | `Enter` | Get off at the Duca d'Aosta mid-station (on the Rumerlo chair) |
 | `C` | Lift cameras: in the chair, valley view, side view |
-| Mouse drag | Look around |
-| `M`, `V`, `Esc`/`P`, `N`, `H` | Same as skiing |
+| Mouse (mouse look on) / mouse drag | Look around |
+| `Esc` | Jump off right here: low down you land it, high up you wipe out |
+| `M`, `V`, `P`, `N`, `H` | Same as skiing |
+
+Stop on the **blue board** at a bottom station and the next chair takes you up by itself; stop on the blue board under the down-going chairs at the top and it takes you down. You can also press `Enter` (or click **Ride up**) there or anywhere along a lift line; near the top station you can **Ride down** instead. Jumping at a passing chair offers **Grab the chair**.
 
 The lift HUD also has clickable **Skip lift**, speed and **Get off** buttons. **Settings → Gameplay → Auto-skip lifts** skips every ride automatically.
 
@@ -155,6 +185,8 @@ The lift HUD also has clickable **Skip lift**, speed and **Get off** buttons. **
 Left stick carves. `A` jumps (hold/release), `LB` gives a speed burst, `X` skates, `B` or `LT` brakes, `RT` or `RB` tucks, `Y` changes camera. D-pad ↓ respawns, D-pad ↑ restarts, View opens the map, Menu pauses, `RS` opens photo mode, `LS` toggles the board, and D-pad → toggles music. On the lift: `A` changes speed, `X` skips, `B` gets off, right stick looks around. On-screen prompts switch to gamepad glyphs automatically.
 
 ## The mountain
+
+The village houses are solid (you bounce off the walls, the camera never goes inside one), and you can walk into them. The forest has white foxes, wolves (they crouch and pounce; if one lands on you, you go down) and owls. Other skiers carve down the runs on a free day and below the chairlifts. Wipe out and your skis pop off, and you end up covered in snow (it shakes off after you get up).
 
 | Run | Difficulty | Notes |
 | --- | --- | --- |
