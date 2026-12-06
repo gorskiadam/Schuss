@@ -22,6 +22,7 @@ import type { JumpStats } from '../skier/physics';
 import { GhostRecorder, ghostAt } from '../skier/ghost';
 import { AISkiers } from '../skier/ai';
 import { Lift } from '../lifts/lift';
+import { PingTrail } from '../net/ping';
 import { nextLiftSpeed, clockMinutesFor } from '../lifts/liftMath';
 import { CameraRig, SKI_CAMS, LIFT_CAMS } from '../camera/rig';
 import { RunTimer, formatTime, splitDelta, medalFor, type CourseTiming, type TimingEvent } from '../modes/timing';
@@ -189,6 +190,14 @@ export class Game {
   /** online: riding the chairlift(s) back up after a lap (instead of a teleport) */
   private mpLift: { chain: Lift[]; i: number; base: number; fast: boolean; route: Route | null; park: boolean } | null = null;
   private rightWas = false;
+  /** after the finish line: when to glide into the lift (-1: not waiting) */
+  private liftAt = -1;
+  /** your run / lap is over: show the way to the lift */
+  private liftGuide = false;
+  private liftTrail: PingTrail | null = null;
+  private liftTarget = new THREE.Vector3();
+  private tmpSeat = new THREE.Vector3();
+  private tmpSeatQ = new THREE.Quaternion();
   private rightTapAt = 0;
 
   // free ride / stats
@@ -773,8 +782,12 @@ export class Game {
     const r = this.world.routes[ri];
     const pr = this.proj[ri];
     if (pr && pr.dist < 60 && pr.s > r.length - 22 && !this.body.crashed && !this.skipping) {
-      // online: ride the chairlift back up with everyone else
-      if (this.mode === 'mp' && this.startMpLift(true)) return;
+      // the bottom of the park: ski over to the chairlift (arrows on the snow show the way)
+      if ((this.mode === 'mp' || this.mode === 'park') && this.lifts.length) {
+        if (!this.liftGuide) this.hud.toast(t('lift.goto'), 2600);
+        this.liftGuide = true;
+        return;
+      }
       this.skipping = true;
       this.fade(t('park.again'), () => {
         this.skipping = false;
@@ -815,6 +828,9 @@ export class Game {
     if (this.ride) this.ride.lift.playerChair = -1;
     this.ride = null;
     this.mpLift = null;
+    this.liftAt = -1;
+    this.liftGuide = false;
+    if (this.liftTrail) this.liftTrail.mesh.visible = false;
     this.ghostFrames = null;
     this.daily = null;
     this.school = null;
@@ -989,6 +1005,8 @@ export class Game {
     const x = p.x - p.tz * lateral, z = p.z + p.tx * lateral;
     this.spawn(x, z, yaw, 8);
     this.setCheckpoint(x, z, yaw, this.world.routes.indexOf(r), at);
+    // after your run is over you just free-ski the run again (no clock)
+    if (this.mp?.done) return;
     this.timer = new RunTimer(tm);
     this.timer.start(this.runClock);
     this.mp?.protect(3);
@@ -1151,7 +1169,7 @@ export class Game {
   private readInput(): SkierInput {
     const inp = this.input;
     if (this.countdown > 0 || this.state !== 'skiing') return { steer: 0, push: false, brake: false, tuck: false, jumpHeld: false };
-    if (this.mode === 'mp' && (this.paused || this.mp?.done)) return { steer: 0, push: false, brake: !!this.mp?.done, tuck: false, jumpHeld: false };
+    if (this.mode === 'mp' && this.paused) return { steer: 0, push: false, brake: false, tuck: false, jumpHeld: false };
     // in the air the arrows do their own thing: ←/→ drift sideways, ↑/↓ balance a flip; A/D spin
     const k = (c: string) => (inp.isKeyDown(c) ? 1 : 0);
     const arrowX = k('ArrowRight') - k('ArrowLeft');
@@ -1353,6 +1371,7 @@ export class Game {
     this.updateFreeRide();
     this.updateSchool(dt);
     this.updateTTFinish(dt);
+    this.updateFinishLift();
     this.updatePrompts();
   }
 
@@ -1584,7 +1603,9 @@ export class Game {
     }
     if (this.mode === 'mp' && (this.mpKind === 'pack' || this.mpKind === 'teamtag')) {
       this.mp?.packLap();
-      if (!this.startMpLift(false)) this.mpLoopTop();
+      // the lap is done: ski over to the lift and ride up (the arrows on the snow show the way)
+      this.liftGuide = true;
+      this.hud.toast(t('lift.goto'), 2600);
       return;
     }
     if (this.mode === 'mp') {
@@ -1601,6 +1622,8 @@ export class Game {
       this.hud.center(formatTime(time), m ? t('tt.medal.' + m) : t('mp.finished'), 2600);
       this.lifetime.runs++;
       this.mp?.localFinish(time, raw, penalty);
+      // no results screen: keep skiing; the lift is the way back up
+      this.liftGuide = true;
       return;
     }
     // time trial / daily
@@ -1638,16 +1661,91 @@ export class Game {
   private updateTTFinish(dt: number) {
     void dt;
     if ((this.mode !== 'tt' && this.mode !== 'daily') || this.finishedAt < 0 || !this.pendingResult) return;
-    if (this.simTime - this.finishedAt > 2.8 || (this.body.speed < 2 && this.simTime - this.finishedAt > 1)) {
-      const res = this.pendingResult;
+    if (this.simTime - this.finishedAt > 1.8) {
+      // no results screen: your time was on screen; ski to the lift and ride up for another go (or Shift+R)
       this.pendingResult = null;
-      this.state = 'results';
-      this.hud.clearTransient();
-      this.hud.showSkiing(false);
-      this.hud.setTimer(null);
       this.ghostModel.root.visible = false;
-      this.menus.results(res, () => this.retry(), () => this.menus.runSelect(() => this.goTitle()), () => this.goTitle());
+      this.liftGuide = true;
+      this.hud.toast(t('lift.goto'), 2600);
     }
+  }
+
+  /** after your run (or lap) is over: arrows on the snow lead you to the nearest lift station */
+  private updateFinishLift() {
+    if (this.mode === 'mp' && this.mp?.done) this.liftGuide = true;
+    const on = this.liftGuide && this.state === 'skiing' && this.liftAllowed();
+    if (!on) {
+      if (this.liftTrail) this.liftTrail.mesh.visible = false;
+      return;
+    }
+    let best: Lift | null = null;
+    let bd = Infinity;
+    for (const l of this.lifts) {
+      const d = Math.hypot(l.loadZone.x - this.body.pos.x, l.loadZone.z - this.body.pos.z);
+      if (d < bd) {
+        bd = d;
+        best = l;
+      }
+    }
+    if (!best) return;
+    if (!this.liftTrail) {
+      this.liftTrail = new PingTrail('#1a7cff');
+      this.scene.add(this.liftTrail.mesh);
+    }
+    this.liftTrail.mesh.visible = true;
+    this.liftTarget.set(best.loadZone.x, 0, best.loadZone.z);
+    this.liftTrail.update(this.renderPos, this.liftTarget, this.world.hf, this.simTime, 99);
+    if (bd < 40 && this.body.speed > 12) this.hud.prompt(t('lift.slow'));
+  }
+
+  /** can you get on a lift right now? (online: not in the middle of a race; your run has to be over) */
+  private liftAllowed(): boolean {
+    if (this.countdown > 0) return false;
+    if (this.mode === 'free' || this.mode === 'school' || this.mode === 'park' || this.mode === 'tt' || this.mode === 'daily') return true;
+    if (this.mode === 'mp') return !!this.mp && (this.mp.done || this.mpKind === 'park' || this.mpKind === 'pack' || this.mpKind === 'teamtag');
+    return false;
+  }
+
+  /** in the air near a lift line: land in a passing chair and ride up from there */
+  private checkChairCatch() {
+    const b = this.body;
+    if (b.grounded || b.crashed || !this.liftAllowed()) return;
+    const p = this.tmpSeat, q = this.tmpSeatQ;
+    for (const l of this.lifts) {
+      const [ax, az] = l.def.bottom, [bx, bz] = l.def.top;
+      const dx = bx - ax, dz = bz - az;
+      const tt = Math.max(0, Math.min(1, ((b.pos.x - ax) * dx + (b.pos.z - az) * dz) / (dx * dx + dz * dz)));
+      if (Math.hypot(b.pos.x - (ax + dx * tt), b.pos.z - (az + dz * tt)) > 10) continue;
+      for (let i = 0; i < l.chairCount; i++) {
+        if (i === l.playerChair) continue;
+        const s = l.chairS(i);
+        // only chairs on the way up, away from the stations
+        if (s < l.loadS + 12 || s > l.unloadS - 25) continue;
+        l.chairTransform(i, p, q);
+        if (Math.abs(p.x - b.pos.x) > 4 || Math.abs(p.z - b.pos.z) > 4) continue;
+        for (let seat = 0; seat < l.def.seats; seat++) {
+          l.seatTransform(i, seat, p, q);
+          const dy = b.pos.y - p.y;
+          if (Math.hypot(p.x - b.pos.x, p.z - b.pos.z) < 1.7 && dy > -2.3 && dy < 1.4) {
+            this.catchChair(l, i, seat);
+            return;
+          }
+        }
+      }
+    }
+  }
+
+  private catchChair(l: Lift, chair: number, seat: number) {
+    this.hud.center(t('lift.caught'), '', 1600);
+    this.audio.clunk();
+    this.rig.bump = 1;
+    if (this.mode === 'free' || this.mode === 'school') this.startBoarding(l);
+    else this.enterLift(l);
+    const bd = this.boarding;
+    if (!bd) return;
+    bd.chair = chair;
+    bd.seat = seat;
+    this.attachChair(bd);
   }
 
   private updateGhost() {
@@ -1852,8 +1950,21 @@ export class Game {
   }
 
   private checkLiftZones() {
-    if (this.mode !== 'free' && this.mode !== 'school') return;
     const b = this.body;
+    this.checkChairCatch();
+    if (this.state !== 'skiing') return;
+    if (this.mode !== 'free' && this.mode !== 'school') {
+      // every other mode: ski into the station (not too fast) and wait for your chair
+      if (b.crashed || !b.grounded || !this.liftAllowed()) return;
+      for (const l of this.lifts) {
+        const d = Math.hypot(b.pos.x - l.loadZone.x, b.pos.z - l.loadZone.z);
+        if (d < l.loadZone.r + 2 && b.speed < 12) {
+          this.enterLift(l);
+          return;
+        }
+      }
+      return;
+    }
     if (b.crashed || !b.grounded) return;
     for (const l of this.lifts) {
       const d = Math.hypot(b.pos.x - l.loadZone.x, b.pos.z - l.loadZone.z);
@@ -2008,10 +2119,10 @@ export class Game {
 
   // ======================================================== online chairlift laps
   /** the lifts from the bottom of the run back to its start: the nearest lift, then a second one if it gets us closer */
-  private mpLiftChain(fromX: number, fromZ: number, toX: number, toZ: number): Lift[] {
-    const chain: Lift[] = [];
-    let x = fromX, z = fromZ;
-    for (let k = 0; k < 2; k++) {
+  private mpLiftChain(fromX: number, fromZ: number, toX: number, toZ: number, first?: Lift): Lift[] {
+    const chain: Lift[] = first ? [first] : [];
+    let x = first ? first.top.x : fromX, z = first ? first.top.z : fromZ;
+    for (let k = first ? 1 : 0; k < 2; k++) {
       let best: Lift | null = null;
       let bd = k === 0 ? 420 : 260;
       for (const l of this.lifts) {
@@ -2039,7 +2150,7 @@ export class Game {
       return { x: p.x, z: p.z };
     }
     const r = this.timedRoute!;
-    const p = r.pointAt((this.mpTiming?.startS ?? 0) + 2);
+    const p = r.pointAt(((this.mode === 'mp' ? this.mpTiming?.startS : this.timer?.course.startS) ?? 0) + 2);
     return { x: p.x, z: p.z };
   }
 
@@ -2061,21 +2172,20 @@ export class Game {
     };
   }
 
-  /** at the bottom: glide into the lift and ride up (false: no lift near, use the old teleport) */
-  private startMpLift(park: boolean): boolean {
-    if (this.mp?.done) return false;
+  /** you skied into a lift station (or jumped into a chair): ride it, and the next one if the run starts higher */
+  private enterLift(first: Lift) {
+    this.liftAt = -1;
+    this.liftGuide = false;
+    const park = this.parkish();
     const st = this.mpLapStart(park);
-    const chain = this.mpLiftChain(this.body.pos.x, this.body.pos.z, st.x, st.z);
-    if (!chain.length) return false;
+    const chain = this.mpLiftChain(this.body.pos.x, this.body.pos.z, st.x, st.z, first);
     let total = 0;
-    for (const l of chain) total += l.rideTotal() + l.interval / 2 + 4;
-    // the real lifts take minutes: online they run fast enough that a ride takes about half a minute
+    for (const l of chain) total += l.rideTotal() + 4;
+    // the real lifts take minutes: here they run fast enough that a ride takes about half a minute
     const base = Math.max(1, total / MP_LIFT_SECONDS);
-    const route = this.timedRoute;
-    this.mpLift = { chain, i: 0, base, fast: false, route, park };
-    this.mpBoard(chain[0], true);
+    this.mpLift = { chain, i: 0, base, fast: false, route: this.timedRoute, park };
+    this.mpBoard(first, true);
     this.hud.toast(t('mp.lift.ride'), 2600);
-    return true;
   }
 
   private mpBoard(l: Lift, glide: boolean) {
@@ -2090,7 +2200,8 @@ export class Game {
     // startBoarding forgets the run: online we keep it for the next lap
     this.timedRoute = ml.route;
     this.mpTiming = tm;
-    this.liftMult = ml.base * (ml.fast ? 2 : 1);
+    // waiting for the chair runs in real time; the ride itself is fast
+    this.liftMult = ml.fast ? 2 : 1;
     this.body.vel.x = 0;
     this.body.vel.y = 0;
     this.body.vel.z = 0;
@@ -2100,7 +2211,7 @@ export class Game {
     const ml = this.mpLift;
     if (!ml) return;
     ml.fast = !ml.fast;
-    this.liftMult = ml.base * (ml.fast ? 2 : 1);
+    this.liftMult = (this.state === 'boarding' ? 1 : ml.base) * (ml.fast ? 2 : 1);
     this.hud.toast(ml.fast ? t('mp.lift.fast') : t('mp.lift.normal'), 1400);
   }
 
@@ -2120,6 +2231,11 @@ export class Game {
     this.liftMult = 1;
     this.timedRoute = ml.route;
     this.state = 'skiing';
+    // solo: the next attempt starts at the gate
+    if (this.mode === 'tt' || this.mode === 'daily') {
+      this.retry();
+      return;
+    }
     if (ml.park) {
       this.spawnParkTop();
       this.mp?.protect(3);
@@ -2252,6 +2368,7 @@ export class Game {
     this.ride = { lift: l, chair: bd.chair, seat: bd.seat, lastS: l.chairS(bd.chair), lastClunk: 0 };
     l.playerChair = bd.chair;
     this.state = 'lift';
+    if (this.mpLift) this.liftMult = this.mpLift.base * (this.mpLift.fast ? 2 : 1);
     this.hud.prompt(null);
     this.rig.liftCam = 'chair';
     this.rig.lookYaw = 0;
@@ -2328,7 +2445,7 @@ export class Game {
       for (let i = ml.i + 1; i < ml.chain.length; i++) more += ml.chain[i].rideTotal() + ml.chain[i].interval / 2 + 4;
       etaLiftSeconds += more;
     }
-    this.liftHud.update(progress, etaLiftSeconds / this.liftMult, ml ? (ml.fast ? 2 : 1) : this.liftMult, this.mode === 'free' || this.mode === 'school' ? `🕒 ${this.clockText()}` : '', this.canGetOff(), !this.continueUp,
+    this.liftHud.update(progress, etaLiftSeconds / (ml && this.state === 'boarding' ? ml.base * (ml.fast ? 2 : 1) : this.liftMult), ml ? (ml.fast ? 2 : 1) : this.liftMult, this.mode === 'free' || this.mode === 'school' ? `🕒 ${this.clockText()}` : '', this.canGetOff(), !this.continueUp,
       { skip: keyLabel(b.skip[0]), speed: ml ? 'D D' : keyLabel(b.liftSpeed[0]), off: keyLabel(b.getOff[0]) }, !ml);
     void l;
   }

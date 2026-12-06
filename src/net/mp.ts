@@ -9,6 +9,7 @@ import {
 import { RemoteSkier, packSnap, FLAG, jacketCss } from './remote';
 import { BotDriver, BOT_STEP, type BotContext, type BotOthers } from './bots';
 import { PingTrail, PING_SECONDS } from './ping';
+import { MiniMap, type MiniDot } from './minimap';
 import { PackSim, PackView, wolfSpots, makeWolves, decodePack, coastPack, catchCheck, PACK, type Wolf, type PackSkier } from './pack';
 import type { SkierBody } from '../skier/physics';
 import { EntryView, LobbyView, ResultsView } from '../ui/lobby';
@@ -147,6 +148,9 @@ export class Multiplayer {
   /** "find me" trails we're following, by player */
   private pings = new Map<string, PingTrail>();
   private pingCool = 0;
+  /** until when the line from me to my teammates shows on the minimap (after I pressed M) */
+  private myPingUntil = 0;
+  private mini: MiniMap | null = null;
   /** Wolf Pack: metres skied in laps already done */
   private packLaps = 0;
   teams: TeamResult[] = [];
@@ -166,7 +170,7 @@ export class Multiplayer {
       const i = ['Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5', 'Digit6', 'Digit7', 'Digit8'].indexOf(e.code);
       if (i >= 0 && (this.g.state === 'skiing' || this.g.state === 'results' || this.g.state === 'lift')) this.emote(i);
       // M online: show the others where we are
-      if (this.g.input.bindings.map.includes(e.code) && this.g.mode === 'mp' && (this.g.state === 'skiing' || this.g.state === 'lift')) this.ping();
+      if (this.g.input.bindings.map.includes(e.code) && this.g.mode === 'mp' && (this.g.state === 'skiing' || this.g.riding)) this.ping();
     });
   }
 
@@ -434,6 +438,8 @@ export class Multiplayer {
     const room = this.room!;
     this.cleanupRace();
     this.info = s;
+    this.mini = new MiniMap(this.g.world, this.g.lifts);
+    this.layer.appendChild(this.mini.el);
     this.screen = 'none';
     this.boostsLeft = s.settings.boost;
     this.superLeft = s.settings.superJumps ?? -1;
@@ -533,6 +539,8 @@ export class Multiplayer {
     this.draftOn = false;
     this.lastScore = -1;
     clearTimeout(this.resultsTimer);
+    this.results?.el.remove();
+    this.results = null;
     this.panel.classList.add('hidden');
     for (const tg of this.tags.values()) tg.el.classList.add('hidden');
     this.selfBubble.el.classList.add('hidden');
@@ -549,6 +557,9 @@ export class Multiplayer {
     this.teams = [];
     for (const tr of this.pings.values()) tr.dispose();
     this.pings.clear();
+    this.myPingUntil = 0;
+    this.mini?.dispose();
+    this.mini = null;
   }
 
   /** seconds until this player's GO (wolf starts later) */
@@ -644,14 +655,8 @@ export class Multiplayer {
       this.lastScore = g.parkScore;
       room.sendEvent({ e: 'score', score: g.parkScore });
     }
-    // spectate someone once we're done
-    if (this.done && performance.now() - this.doneAt > 2500) {
-      const cur = this.remotes.get(this.spectateId);
-      if (!cur || cur.finished || cur.out || !cur.snap) {
-        this.spectateId = '';
-        for (const [id, r] of this.remotes) if (r.snap && !r.finished && !r.out && r.silence() < 3) this.spectateId = id;
-      }
-    } else this.spectateId = '';
+    // no spectating: after your run you keep skiing and ride the lift like everyone else
+    this.spectateId = '';
   }
 
   /** route progress (m) of this player */
@@ -1109,7 +1114,7 @@ export class Multiplayer {
       this.g.hud.toast(t('mp.ping.wait'), 1200);
       return;
     }
-    this.pingCool = performance.now() + 5000;
+    this.pingCool = performance.now() + 3000;
     this.room.sendEvent({ e: 'ping' });
   }
 
@@ -1117,7 +1122,10 @@ export class Multiplayer {
     const room = this.room;
     if (!room || !this.info) return;
     if (id === room.me) {
+      // straight away on my screen too: lines to the people who now see my trail
+      this.myPingUntil = performance.now() + PING_SECONDS * 1000;
       this.g.hud.toast(t(isTeamKind(this.kind) ? 'mp.ping.sentTeam' : 'mp.ping.sent'), 2200);
+      this.g.audio.click();
       return;
     }
     // in team modes only your own team follows you
@@ -1133,6 +1141,35 @@ export class Multiplayer {
     tr.until = performance.now() + PING_SECONDS * 1000;
     this.g.hud.toast(t('mp.ping.got', { name: this.name(id) }), 3000);
     this.g.audio.click();
+  }
+
+  /** the minimap: everyone's position, and the ping lines */
+  private updateMini() {
+    const mini = this.mini;
+    const room = this.room;
+    if (!mini || !room || !this.info) return;
+    mini.show(true);
+    const b = this.g.board;
+    const liftHud = this.g.liftHud.el;
+    mini.place(!liftHud.classList.contains('hidden') ? liftHud : b.el.classList.contains('hidden') ? b.chip : b.el);
+    const now = performance.now();
+    const team = isTeamKind(this.kind);
+    const dots: MiniDot[] = [];
+    const lines: { x: number; z: number; color: string }[] = [];
+    const mine = now < this.myPingUntil;
+    for (const [id, r] of this.remotes) {
+      const p = room.player(id);
+      if (!p || !r.snap || !this.info.order.includes(id) || r.silence() > 6 || (r.flags & FLAG.out)) continue;
+      const color = jacketCss(this.jacketOf(p), this.wolfOf(id));
+      const mate = team && !this.rivals(id, room.me);
+      const ping = this.pings.has(id);
+      dots.push({ id, x: r.pos.x, z: r.pos.z, color, mate, ping });
+      if (ping) lines.push({ x: r.pos.x, z: r.pos.z, color });
+      // I pinged: a line to everyone who sees my trail
+      else if (mine && (!team || mate)) lines.push({ x: r.pos.x, z: r.pos.z, color: '#ffffff' });
+    }
+    const me = this.g.renderPosition;
+    mini.update({ x: me.x, z: me.z, yaw: this.g.body.yaw }, dots, lines, now / 1000);
   }
 
   private updatePings() {
@@ -1170,7 +1207,8 @@ export class Multiplayer {
   private showResults() {
     const room = this.room;
     if (!room || !this.standings || !this.info) return;
-    this.g.endMpRace();
+    // no results screen: a small card while you keep skiing (Rematch / Lobby on it)
+    this.results?.el.remove();
     this.screen = 'results';
     this.panel.classList.add('hidden');
     this.results = new ResultsView({
@@ -1183,7 +1221,8 @@ export class Multiplayer {
       onLobby: () => room.toLobby(),
       onLeave: () => this.leave(),
     });
-    this.g.menus.custom(this.results.el, () => this.leave());
+    this.results.el.className = 'mp-results-float';
+    this.layer.appendChild(this.results.el);
     this.results.render();
     const meRow = this.standings.find((s) => s.id === room.me);
     const won = this.teams.length ? this.teams[0].place === 1 && this.teams[1]?.place !== 1 && this.teams[0].team === meRow?.team : meRow?.place === 1;
@@ -1220,10 +1259,12 @@ export class Multiplayer {
     if (!live) {
       for (const tg of this.tags.values()) tg.el.classList.add('hidden');
       this.selfBubble.el.classList.add('hidden');
+      this.mini?.show(false);
       return;
     }
     this.updateTags();
-    if ((g.state === 'skiing' || g.riding) && performance.now() - this.panelAt > 200) {
+    this.updateMini();
+    if ((g.state === 'skiing' || g.riding) && this.screen !== 'results' && performance.now() - this.panelAt > 200) {
       this.panelAt = performance.now();
       this.updatePanel();
     }
